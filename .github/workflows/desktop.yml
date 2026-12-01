@@ -101,6 +101,7 @@ jobs:
           app=app/build/macos/Build/Products/Release/vnt_app.app
           launcher="$app/Contents/MacOS/vnt_app"
           test -x "$launcher"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :LSUIElement' "$app/Contents/Info.plist")" = true
           lipo -archs "$launcher"
           find "$app/Contents/MacOS" "$app/Contents/Frameworks" -type f -print0 |
           while IFS= read -r -d '' binary; do

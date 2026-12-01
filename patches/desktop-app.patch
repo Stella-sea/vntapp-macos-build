@@ -1818,25 +1818,98 @@ index 5093b86..d289c57 100644
        uiCall.send(info);
      }, stopFn: () {
        uiCall.send('stop');
+diff --git a/macos/Runner/AppDelegate.swift b/macos/Runner/AppDelegate.swift
+index e7613a2..8674405 100644
+--- a/macos/Runner/AppDelegate.swift
++++ b/macos/Runner/AppDelegate.swift
+@@ -3,6 +3,14 @@ import FlutterMacOS
+ 
+ @NSApplicationMain
+ class AppDelegate: FlutterAppDelegate {
++  func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
++    guard let window = sender.windows.first(where: { $0 is MainFlutterWindow }) as? MainFlutterWindow else {
++      return true
++    }
++    window.showMainWindow()
++    return false
++  }
++
+   override func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+     // 应用常驻托盘，显式退出由 Dart 的 exit 路径完成。
+     return false
+diff --git a/macos/Runner/Info.plist b/macos/Runner/Info.plist
+index 4789daa..2d477df 100644
+--- a/macos/Runner/Info.plist
++++ b/macos/Runner/Info.plist
+@@ -22,6 +22,8 @@
+ 	<string>$(FLUTTER_BUILD_NUMBER)</string>
+ 	<key>LSMinimumSystemVersion</key>
+ 	<string>$(MACOSX_DEPLOYMENT_TARGET)</string>
++	<key>LSUIElement</key>
++	<true/>
+ 	<key>NSHumanReadableCopyright</key>
+ 	<string>$(PRODUCT_COPYRIGHT)</string>
+ 	<key>NSMainNibFile</key>
 diff --git a/macos/Runner/MainFlutterWindow.swift b/macos/Runner/MainFlutterWindow.swift
-index 3cc05eb..4db2acf 100644
+index 3cc05eb..30043f8 100644
 --- a/macos/Runner/MainFlutterWindow.swift
 +++ b/macos/Runner/MainFlutterWindow.swift
-@@ -1,8 +1,14 @@
+@@ -1,8 +1,38 @@
  import Cocoa
 +import Darwin
  import FlutterMacOS
  
  class MainFlutterWindow: NSWindow {
++  private static let reopenNotification = Notification.Name("top.wherewego.vntApp.reopen")
++
    override func awakeFromNib() {
-+    // The original instance keeps its Dock icon until the elevated window is ready.
-+    if geteuid() == 0 && ProcessInfo.processInfo.environment["VNT_READY_TOKEN"] != nil {
-+      NSApplication.shared.setActivationPolicy(.accessory)
++    let process = ProcessInfo.processInfo
++    let isAdminRelaunch = geteuid() == 0 &&
++      process.environment["VNT_READY_TOKEN"]?.range(
++        of: "^[0-9a-f]{32}$", options: .regularExpression
++      ) != nil
++    NSLog("VntApp startup pid=%d uid=%u policy=%ld bundle=%@ adminRelaunch=%d",
++          process.processIdentifier, geteuid(), NSApp.activationPolicy().rawValue,
++          Bundle.main.bundlePath, isAdminRelaunch ? 1 : 0)
++
++    let notifications = DistributedNotificationCenter.default()
++    if !isAdminRelaunch, let bundleIdentifier = Bundle.main.bundleIdentifier,
++       let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier)
++         .first(where: {
++           $0.processIdentifier != process.processIdentifier &&
++             $0.isFinishedLaunching && !$0.isTerminated
++         }) {
++      NSLog("VntApp reopening existing pid=%d", running.processIdentifier)
++      notifications.postNotificationName(Self.reopenNotification,
++                                         object: String(running.processIdentifier),
++                                         userInfo: nil, deliverImmediately: true)
++      exit(EXIT_SUCCESS)
 +    }
++
++    notifications.addObserver(self, selector: #selector(handleReopenNotification(_:)),
++                              name: Self.reopenNotification,
++                              object: String(process.processIdentifier))
 +
      let flutterViewController = FlutterViewController()
      let windowFrame = self.frame
      self.contentViewController = flutterViewController
+@@ -12,4 +42,16 @@ class MainFlutterWindow: NSWindow {
+ 
+     super.awakeFromNib()
+   }
++
++  func showMainWindow() {
++    if isMiniaturized {
++      deminiaturize(nil)
++    }
++    makeKeyAndOrderFront(nil)
++    NSApp.activate(ignoringOtherApps: true)
++  }
++
++  @objc private func handleReopenNotification(_ notification: Notification) {
++    showMainWindow()
++  }
+ }
 diff --git a/rust/src/api/vnt_api.rs b/rust/src/api/vnt_api.rs
 index 7fc2e12..557d77c 100644
 --- a/rust/src/api/vnt_api.rs

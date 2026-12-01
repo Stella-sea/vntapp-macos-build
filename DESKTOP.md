@@ -75,10 +75,12 @@ Use a non-production profile for a manual acceptance check:
 
 1. Update over an old installation. Confirm the profiles, default profile,
    connection options, and device identifier still match.
-2. On macOS, cancel an elevation request, then authorize on retry. Confirm the
-   elevated window appears without a second Dock icon. Confirm that it
-   connects, can be hidden and reopened from the menu bar, and disconnects
-   when quitting.
+2. On macOS, note the current recent apps in the Dock. Launch VntApp, authorize
+   the restart, and quit from the menu bar. Repeat three times and check that
+   these launches did not add any VntApp items to the Dock. VntApp starts as a
+   menu bar app with a window, so it has no running indicator in the Dock.
+   While connected, hide the window and reopen the installed app from Finder.
+   The existing window should come forward and the connection should stay up.
 3. Open the network binding section. Check that the proxy TUN is absent from
    the physical adapter list. Connect with the proxy TUN running and inspect
    the core log's interface and IPv4. Capture STUN/P2P on the reported adapter.
