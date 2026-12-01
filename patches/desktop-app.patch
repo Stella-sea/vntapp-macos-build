@@ -1819,16 +1819,16 @@ index 5093b86..d289c57 100644
      }, stopFn: () {
        uiCall.send('stop');
 diff --git a/macos/Runner/AppDelegate.swift b/macos/Runner/AppDelegate.swift
-index e7613a2..8674405 100644
+index e7613a2..074cf2f 100644
 --- a/macos/Runner/AppDelegate.swift
 +++ b/macos/Runner/AppDelegate.swift
 @@ -3,6 +3,14 @@ import FlutterMacOS
  
  @NSApplicationMain
  class AppDelegate: FlutterAppDelegate {
-+  func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
++  override func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
 +    guard let window = sender.windows.first(where: { $0 is MainFlutterWindow }) as? MainFlutterWindow else {
-+      return true
++      return super.applicationShouldHandleReopen(sender, hasVisibleWindows: flag)
 +    }
 +    window.showMainWindow()
 +    return false
