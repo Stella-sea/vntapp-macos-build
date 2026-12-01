@@ -1357,7 +1357,7 @@ index f239373..91e1144 100644
    }
  }
 diff --git a/lib/network_config_input_page.dart b/lib/network_config_input_page.dart
-index afbe7de..fb5513a 100644
+index afbe7de..05f5a9f 100644
 --- a/lib/network_config_input_page.dart
 +++ b/lib/network_config_input_page.dart
 @@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
@@ -1481,12 +1481,10 @@ index afbe7de..fb5513a 100644
                              return '请输入有效的 IPv4 地址';
                            }
                            return null;
-@@ -980,8 +993,75 @@ class _NetworkConfigInputPageState extends State<NetworkConfigInputPage> {
-         return null;
+@@ -981,6 +994,73 @@ class _NetworkConfigInputPageState extends State<NetworkConfigInputPage> {
        },
      );
-+    }
-+  }
+   }
 +
 +  Future<void> _refreshAdapters() async {
 +    setState(() {
@@ -1553,11 +1551,10 @@ index afbe7de..fb5513a 100644
 +        ),
 +      ],
 +    ];
-   }
--}
++  }
+ }
  
  String? stripPrefix(String input, String prefix) {
-   if (input.startsWith(prefix)) {
 diff --git a/lib/physical_network.dart b/lib/physical_network.dart
 new file mode 100644
 index 0000000..4a6f376

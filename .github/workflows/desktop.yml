@@ -61,6 +61,9 @@ jobs:
       - name: Resolve Flutter dependencies
         working-directory: app
         run: flutter pub get --enforce-lockfile
+      - name: Check Dart application
+        working-directory: app
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings lib
       - name: Test app
         working-directory: app
         shell: bash
