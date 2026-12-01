@@ -43,9 +43,16 @@ On macOS, use `pwsh` for preparation and run the remaining commands in Bash:
 ```bash
 pwsh -File ./scripts/prepare.ps1 -AppPath ./app -Platform macos
 cd app
+export XCODE_XCCONFIG_FILE="$(mktemp -t vntapp-arch)"
+printf 'ARCHS = %s\nONLY_ACTIVE_ARCH = NO\n' "$(uname -m)" > "$XCODE_XCCONFIG_FILE"
+if [ "$(uname -m)" = arm64 ]; then
+  printf 'MACOSX_DEPLOYMENT_TARGET = 11.0\nALWAYS_EMBED_SWIFT_STANDARD_LIBRARIES = NO\n' >> "$XCODE_XCCONFIG_FILE"
+fi
 flutter pub get --enforce-lockfile
 flutter test
 flutter build macos --release --build-name=1.2.13
+rm "$XCODE_XCCONFIG_FILE"
+unset XCODE_XCCONFIG_FILE
 bundle=build/macos/Build/Products/Release/vnt_app.app
 lipo -archs "$bundle/Contents/MacOS/vnt_app"
 hdiutil create -volname 'VntApp 1.2.13' -srcfolder "$bundle" -format UDZO VntApp-1.2.13.dmg

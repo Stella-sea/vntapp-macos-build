@@ -80,6 +80,11 @@ jobs:
           if [[ "$PLATFORM" == macos ]]; then
             export XCODE_XCCONFIG_FILE="$RUNNER_TEMP/vntapp-arch.xcconfig"
             printf 'ARCHS = %s\nONLY_ACTIVE_ARCH = NO\n' "$ARCH" > "$XCODE_XCCONFIG_FILE"
+            if [[ "$ARCH" == arm64 ]]; then
+              # Big Sur already supplies the Swift runtime for Apple Silicon.
+              # Xcode's back-deployment overlays for 10.14 can be Intel-only.
+              printf 'MACOSX_DEPLOYMENT_TARGET = 11.0\nALWAYS_EMBED_SWIFT_STANDARD_LIBRARIES = NO\n' >> "$XCODE_XCCONFIG_FILE"
+            fi
           fi
           flutter build "$PLATFORM" --release --build-name=1.2.13 --build-number="$BUILD_NUMBER"
       - name: Package Windows installer and ZIP
