@@ -1,3 +1,319 @@
+diff --git a/lib/config_transfer.dart b/lib/config_transfer.dart
+new file mode 100644
+index 0000000..03ebef9
+--- /dev/null
++++ b/lib/config_transfer.dart
+@@ -0,0 +1,310 @@
++import 'dart:convert';
++import 'dart:io';
++
++import 'package:uuid/uuid.dart';
++
++import 'data_persistence.dart';
++import 'desktop_config_store.dart';
++import 'network_config.dart';
++import 'physical_network.dart';
++import 'utils/ip_utils.dart';
++
++enum ImportStrategy { merge, overwrite, replace }
++
++class ConfigurationTransfer {
++  static const maxBytes = 2 * 1024 * 1024;
++  static const _version = 1;
++
++  static String export(List<NetworkConfig> profiles, {required bool includeSecrets}) {
++    return const JsonEncoder.withIndent('  ').convert({
++      'schema_version': _version,
++      'app_version': '1.2.13',
++      'exported_at': DateTime.now().toUtc().toIso8601String(),
++      'source_os': Platform.operatingSystem,
++      'profiles': profiles.map((profile) {
++        final config = profile.toJson();
++        if (!includeSecrets) {
++          config['token'] = '';
++          config['password'] = '';
++          // Endpoint URLs can also carry authentication in userinfo or query strings.
++          for (final field in ['server_address', 'stun_server', 'dns']) {
++            final value = config[field];
++            config[field] = value is List<String>
++                ? value.map(_redactEndpoint).toList()
++                : _redactEndpoint(value as String);
++          }
++        }
++        return config;
++      }).toList(),
++    });
++  }
++
++  static String _redactEndpoint(String value) {
++    final uri = Uri.tryParse(value);
++    if (uri == null || !value.contains('://')) return value;
++    return uri.replace(userInfo: '', query: '', fragment: '').toString()
++        .replaceFirst(RegExp(r'[?#]+$'), '');
++  }
++
++  static List<NetworkConfig> parse(String text) {
++    final Object? root;
++    try {
++      root = jsonDecode(text);
++    } on FormatException {
++      throw const FormatException('导入文件不是有效 JSON');
++    }
++    if (root is! Map<String, dynamic> ||
++        root['schema_version'] != _version ||
++        root['app_version'] is! String ||
++        root['source_os'] is! String ||
++        DateTime.tryParse(root['exported_at']?.toString() ?? '') == null ||
++        root['profiles'] is! List) {
++      throw const FormatException('导入文件格式或版本不受支持');
++    }
++    final settings = root['global_settings'];
++    if (settings != null && settings is! Map<String, dynamic>) {
++      throw const FormatException('global_settings 必须是 JSON 对象');
++    }
++    final list = root['profiles'] as List<dynamic>;
++    if (list.isEmpty || list.length > 500) {
++      throw const FormatException('导入文件应包含 1 至 500 条配置');
++    }
++    final profiles = <NetworkConfig>[];
++    for (var i = 0; i < list.length; i++) {
++      final record = list[i];
++      final NetworkConfig profile;
++      try {
++        profile = NetworkConfig.fromJson(record as Map<String, dynamic>);
++      } catch (_) {
++        throw FormatException('第 ${i + 1} 条配置包含字段缺失、类型错误或未知绑定模式');
++      }
++      final invalidField = _invalidField(profile);
++      if (invalidField != null) {
++        throw FormatException('第 ${i + 1} 条配置的 $invalidField 无效');
++      }
++      profiles.add(profile);
++    }
++    return profiles;
++  }
++
++  static String? _invalidField(NetworkConfig profile) {
++    if (profile.configName.trim().isEmpty || profile.configName.length > 128) {
++      return '配置名称';
++    }
++    if (utf8.encode(profile.token).length > 64) return '房间 Token';
++    final host = Uri.tryParse(profile.serverAddress.contains('://')
++        ? profile.serverAddress : 'vnt://${profile.serverAddress}');
++    if (host == null || host.host.isEmpty ||
++        (host.hasPort && (host.port == 0 || host.port > 65535)) ||
++        (!host.hasPort && !{'txt', 'ws', 'wss'}.contains(host.scheme))) {
++      return '服务器地址';
++    }
++    if (!{'UDP', 'TCP', 'WS', 'WSS'}.contains(profile.protocol.toUpperCase())) {
++      return '连接协议';
++    }
++    if (profile.virtualIPv4.isNotEmpty &&
++        Ipv4Addr.tryParse(profile.virtualIPv4) == null) return '虚拟 IPv4';
++    if (profile.bindingMode == BindingMode.fixed &&
++        !PhysicalNetwork.validAddress(profile.localIpv4)) return '固定 IPv4';
++    if (profile.bindingMode == BindingMode.named && profile.bindingAdapter.trim().isEmpty) {
++      return '指定网卡';
++    }
++    if (profile.mtu < 0 || profile.mtu > 65535) return 'MTU';
++    if (profile.ports.any((port) => port < 0 || port > 65535)) return '端口';
++    if (!profile.simulatedPacketLossRate.isFinite ||
++        profile.simulatedPacketLossRate < 0 ||
++        profile.simulatedPacketLossRate > 1) return '模拟丢包率';
++    if (profile.simulatedLatency < 0) return '模拟延迟';
++    if (!{'all', 'ipv4', 'ipv6'}.contains(profile.punchModel)) return '打洞模式';
++    if (!{'all', 'relay', 'p2p'}.contains(profile.useChannelType)) return '通道模式';
++    if (!{'', 'none', 'aes_gcm', 'aes_cbc', 'aes_ecb', 'sm4_cbc', 'xor',
++          'chacha20', 'chacha20_poly1305'}.contains(profile.encryptionAlgorithm)) {
++      return '加密算法';
++    }
++    if (!{'', 'none', 'lz4'}.contains(profile.compressor) &&
++        !RegExp(r'^zstd,([1-9]|1\d|2[0-2])$').hasMatch(profile.compressor)) {
++      return '压缩设置';
++    }
++    try {
++      for (final route in profile.inIps) {
++        final bits = int.tryParse(route.split(',').first.split('/').last);
++        if (bits == null || bits < 0 || bits > 32) return '入站路由';
++        IpUtils.parseInIpString(route);
++      }
++    } catch (_) {
++      return '入站路由';
++    }
++    try {
++      for (final route in profile.outIps) {
++        final bits = int.tryParse(route.split('/').last);
++        if (bits == null || bits < 0 || bits > 32) return '出站路由';
++        IpUtils.parseOutIpString(route);
++      }
++    } catch (_) {
++      return '出站路由';
++    }
++    final mappingPattern = RegExp(
++      r'^(tcp|udp):(\[[0-9a-f:]+\]|[\d.]+):(\d+)-(\[[0-9a-f:]+\]|[\w.-]+):(\d+)$',
++      caseSensitive: false,
++    );
++    for (final mapping in profile.portMappings) {
++      final parts = mappingPattern.firstMatch(mapping.trim());
++      if (parts == null ||
++          InternetAddress.tryParse(parts.group(2)!.replaceAll(RegExp(r'[\[\]]'), '')) == null ||
++          [parts.group(3)!, parts.group(5)!].any((value) {
++            final port = int.tryParse(value);
++            return port == null || port < 1 || port > 65535;
++          })) {
++        return '端口映射';
++      }
++    }
++    return null;
++  }
++
++  static List<String> adaptAdapters(
++      List<NetworkConfig> imported, List<PhysicalAdapter> adapters) {
++    final changed = <String>[];
++    for (final profile in imported) {
++      if (profile.bindingMode != BindingMode.named) continue;
++      final adapter = PhysicalNetwork.find(adapters, profile.bindingAdapter);
++      if (adapter == null) {
++        changed.add(profile.configName);
++        profile.bindingMode = BindingMode.automatic;
++        profile.bindingAdapter = '';
++        profile.bindingFallback = false;
++      } else {
++        profile.bindingAdapter = adapter.id;
++      }
++    }
++    return changed;
++  }
++
++  static List<NetworkConfig> combine(
++      List<NetworkConfig> existing, List<NetworkConfig> imported, ImportStrategy strategy) {
++    final next = strategy == ImportStrategy.replace ? <NetworkConfig>[] : [...existing];
++    for (final source in imported) {
++      final profile = NetworkConfig.fromJson(source.toJson());
++      final duplicate = next.indexWhere((item) => item.configName.trim() == profile.configName.trim());
++      if (strategy == ImportStrategy.overwrite && duplicate >= 0) {
++        profile.itemKey = next[duplicate].itemKey;
++        next[duplicate] = profile;
++      } else {
++        final original = profile.configName.trim();
++        var suffix = 2;
++        while (next.any((item) => item.configName.trim() == profile.configName.trim())) {
++          profile.configName = '$original ($suffix)';
++          suffix++;
++        }
++        profile.itemKey = const Uuid().v4();
++        next.add(profile);
++      }
++    }
++    return next;
++  }
++
++  static Future<String?> chooseFile({required bool save}) async {
++    final ProcessResult picker;
++    if (Platform.isMacOS) {
++      picker = await Process.run('/usr/bin/osascript', ['-e', save
++          ? 'POSIX path of (choose file name with prompt "导出 VntApp 配置" default name "vntapp-profiles.json")'
++          : 'POSIX path of (choose file with prompt "选择 VntApp JSON 配置" of type {"public.json"})']);
++    } else {
++      final windows = Platform.environment['SystemRoot'] ?? r'C:\Windows';
++      picker = await Process.run(
++        '$windows/System32/WindowsPowerShell/v1.0/powershell.exe',
++        ['-NoProfile', '-STA', '-Command',
++          '\$save = \$${save ? 'true' : 'false'}\n$_windowsPicker'],
++        stdoutEncoding: utf8,
++      );
++    }
++    if (picker.exitCode != 0) {
++      if (Platform.isMacOS && picker.stderr.toString().contains('(-128)')) return null;
++      throw const FileSystemException('无法打开文件选择对话框');
++    }
++    final path = picker.stdout.toString().replaceFirst(RegExp(r'\r?\n$'), '');
++    return path.isEmpty ? null : path;
++  }
++
++  static Future<String> readFile(String path) async {
++    final Stream<List<int>> input;
++    Process? process;
++    if (Platform.isMacOS) {
++      final store = await DataPersistence.desktopStore();
++      process = await store.startMacAsUser('/bin/cat', [path]);
++      input = process.stdout;
++    } else {
++      input = File(path).openRead();
++    }
++    final bytes = <int>[];
++    try {
++      await for (final chunk in input) {
++        if (bytes.length + chunk.length > maxBytes) {
++          throw const FormatException('导入文件大小不能超过 2 MB');
++        }
++        bytes.addAll(chunk);
++      }
++      if (process != null && await process.exitCode != 0) {
++        throw const FileSystemException('无法读取导入文件');
++      }
++    } finally {
++      process?.kill();
++    }
++    try {
++      return utf8.decode(bytes);
++    } on FormatException {
++      throw const FormatException('导入文件必须使用 UTF-8 编码');
++    }
++  }
++
++  static Future<void> writeFile(String path, String content) async {
++    if (!Platform.isMacOS) {
++      await DesktopConfigStore.atomicWrite(File(path), content);
++      return;
++    }
++    final store = await DataPersistence.desktopStore();
++    final process = await store.startMacAsUser('/usr/bin/perl', ['-e', _writeExport, path]);
++    final output = process.stdout.drain<void>();
++    process.stdin.add(utf8.encode(content));
++    await process.stdin.close();
++    await output;
++    if (await process.exitCode != 0) throw const FileSystemException('导出文件写入失败');
++  }
++}
++
++const _windowsPicker = r'''
++$ErrorActionPreference = 'Stop'
++[Console]::OutputEncoding = New-Object Text.UTF8Encoding($false)
++Add-Type -AssemblyName System.Windows.Forms
++if ($save) {
++  $dialog = New-Object System.Windows.Forms.SaveFileDialog
++  $dialog.FileName = 'vntapp-profiles.json'
++} else {
++  $dialog = New-Object System.Windows.Forms.OpenFileDialog
++}
++$dialog.Filter = 'VntApp JSON (*.json)|*.json'
++$dialog.DefaultExt = 'json'
++$dialog.AddExtension = $true
++try {
++  if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
++    [Console]::WriteLine($dialog.FileName)
++  }
++} finally {
++  $dialog.Dispose()
++}
++''';
++
++const _writeExport = r'''
++use strict;
++use File::Basename qw(dirname);
++use File::Temp qw(tempfile);
++use IO::Handle;
++my ($path) = @ARGV;
++my ($out, $temporary) = tempfile('.vntapp-XXXXXX', DIR => dirname($path), UNLINK => 1);
++binmode STDIN;
++binmode $out;
++while (read(STDIN, my $bytes, 65536)) {
++    print {$out} $bytes or die "write export";
++}
++$out->flush && $out->sync && close($out) or die "sync export";
++rename($temporary, $path) or die "replace export";
++''';
 diff --git a/lib/data_persistence.dart b/lib/data_persistence.dart
 index 7498dc7..f28b887 100644
 --- a/lib/data_persistence.dart
@@ -216,10 +532,10 @@ index 7498dc7..f28b887 100644
  }
 diff --git a/lib/desktop_config_store.dart b/lib/desktop_config_store.dart
 new file mode 100644
-index 0000000..7943802
+index 0000000..dc481cc
 --- /dev/null
 +++ b/lib/desktop_config_store.dart
-@@ -0,0 +1,320 @@
+@@ -0,0 +1,325 @@
 +import 'dart:convert';
 +import 'dart:io';
 +
@@ -237,10 +553,11 @@ index 0000000..7943802
 +    'is-auto-start', 'is-auto-connect', 'default-key',
 +  };
 +
-+  DesktopConfigStore(this.directory, {this.macUsername});
++  DesktopConfigStore(this.directory, {this.macUsername, this.probeLegacyFiles = true});
 +
 +  final Directory directory;
 +  final String? macUsername;
++  final bool probeLegacyFiles;
 +  File get _file => File('${directory.path}/config.json');
 +
 +  static Future<DesktopConfigStore> open() async {
@@ -339,13 +656,13 @@ index 0000000..7943802
 +  Future<Map<String, dynamic>> _readLegacy() async {
 +    final prefs = await SharedPreferences.getInstance();
 +    final candidates = <File>[];
-+    if (Platform.isWindows) {
++    if (probeLegacyFiles && Platform.isWindows) {
 +      final appDir = File(Platform.resolvedExecutable).parent;
 +      candidates.addAll([
 +        File('${directory.parent.path}/com.example/vnt_app/shared_preferences.json'),
 +        File('${appDir.path}/shared_preferences.json'),
 +      ]);
-+    } else if (Platform.isMacOS) {
++    } else if (probeLegacyFiles && Platform.isMacOS) {
 +      final home = directory.parent.parent.parent;
 +      candidates.add(File('${home.path}/Library/Preferences/top.wherewego.vntApp.plist'));
 +      if (macUsername != null) {
@@ -425,9 +742,9 @@ index 0000000..7943802
 +      final backups = Directory('${directory.path}/backups');
 +      if (previous != null) {
 +        await backups.create();
-+        await _atomicWrite(File('${backups.path}/$stamp.json'), previous);
++        await atomicWrite(File('${backups.path}/$stamp.json'), previous);
 +      }
-+      await _atomicWrite(_file, next);
++      await atomicWrite(_file, next);
 +      if (previous != null) {
 +        final entries = await backups.list().where((entry) => entry is File &&
 +            RegExp(r'[/\\]\d{4}-\d{2}-\d{2}T[\d.-]+Z\.json$').hasMatch(entry.path)).toList();
@@ -445,7 +762,7 @@ index 0000000..7943802
 +    }
 +  }
 +
-+  static Future<void> _atomicWrite(File destination, String content) async {
++  static Future<void> atomicWrite(File destination, String content) async {
 +    final staging = await destination.parent.createTemp('.save-');
 +    try {
 +      final temporary = File('${staging.path}/config.tmp');
@@ -468,10 +785,14 @@ index 0000000..7943802
 +
 +  Future<Process> _macProcess(String operation) async {
 +    final args = ['-e', _macStore, directory.path, operation, '$backupCount'];
++    return startMacAsUser('/usr/bin/perl', args);
++  }
++
++  Future<Process> startMacAsUser(String program, List<String> args) async {
 +    final process = macUsername == null
-+        ? await Process.start('/usr/bin/perl', args)
++        ? await Process.start(program, args)
 +        : await Process.start(
-+            '/usr/bin/sudo', ['-n', '-u', macUsername!, '--', '/usr/bin/perl', ...args]);
++            '/usr/bin/sudo', ['-n', '-u', macUsername!, '--', program, ...args]);
 +    process.stderr.drain<void>();
 +    return process;
 +  }
@@ -541,18 +862,20 @@ index 0000000..7943802
 +}
 +''';
 diff --git a/lib/main.dart b/lib/main.dart
-index 81c5449..355b828 100644
+index 81c5449..bcc814f 100644
 --- a/lib/main.dart
 +++ b/lib/main.dart
-@@ -8,6 +8,7 @@ import 'network_config_input_page.dart';
+@@ -7,7 +7,9 @@ import 'connected_page.dart';
+ import 'network_config_input_page.dart';
  import 'custom_app_bar.dart';
  import 'data_persistence.dart';
++import 'config_transfer.dart';
  import 'network_config.dart';
 +import 'physical_network.dart';
  import 'about_page.dart';
  import 'dart:async';
  import 'settings_page.dart';
-@@ -50,7 +51,7 @@ Future<bool> isRunningAsRoot() async {
+@@ -50,7 +52,7 @@ Future<bool> isRunningAsRoot() async {
  /// 关键:提权助手运行在 root 的 Mach bootstrap 里,不在用户 Aqua 会话中,
  /// 直接启动 GUI 会连不上 WindowServer 而闪退(r3/r4 的教训)。
  /// 须用 launchctl asuser 把进程放回当前登录用户的 Aqua 会话,
@@ -561,7 +884,7 @@ index 81c5449..355b828 100644
  Future<bool> relaunchAsAdmin(String token) async {
    if (!Platform.isMacOS) return false;
    try {
-@@ -71,17 +72,11 @@ Future<bool> relaunchAsAdmin(String token) async {
+@@ -71,17 +73,11 @@ Future<bool> relaunchAsAdmin(String token) async {
      String shellQuote(String value) => "'${value.replaceAll("'", "'\\''")}'";
      String appleScriptEscape(String value) =>
          value.replaceAll('\\', '\\\\').replaceAll('"', '\\"');
@@ -584,7 +907,7 @@ index 81c5449..355b828 100644
      final exe = appleScriptEscape(Platform.resolvedExecutable);
      final script = 'do shell script ("${appleScriptEscape(prefix)}" & '
          '(quoted form of "$exe") & "${appleScriptEscape(suffix)}") '
-@@ -96,15 +91,12 @@ Future<bool> relaunchAsAdmin(String token) async {
+@@ -96,15 +92,12 @@ Future<bool> relaunchAsAdmin(String token) async {
  
  Future<void> main() async {
    WidgetsFlutterBinding.ensureInitialized(); // 确保Flutter框架已初始化
@@ -606,7 +929,7 @@ index 81c5449..355b828 100644
    try {
      await setupStableWorkDir();
    } catch (e) {
-@@ -124,7 +116,16 @@ Future<void> main() async {
+@@ -124,7 +117,16 @@ Future<void> main() async {
    if (Platform.isWindows || Platform.isMacOS || Platform.isLinux) {
      await windowManager.ensureInitialized();
  
@@ -624,7 +947,7 @@ index 81c5449..355b828 100644
      windowManager.setTitle('VNT app');
      if (windowSize != null) {
        await windowManager.setSize(windowSize);
-@@ -286,7 +287,6 @@ class _HomePageState extends State<HomePage> with WindowListener {
+@@ -286,7 +288,6 @@ class _HomePageState extends State<HomePage> with WindowListener {
          }
        }
      }
@@ -632,7 +955,7 @@ index 81c5449..355b828 100644
  
      if (adminRelaunchInProgress) return;
      await _connect(defaultConf);
-@@ -365,7 +365,7 @@ class _HomePageState extends State<HomePage> with WindowListener {
+@@ -365,7 +366,7 @@ class _HomePageState extends State<HomePage> with WindowListener {
      if (!mounted) return;
      ScaffoldMessenger.of(context).showSnackBar(
        const SnackBar(content: Text(
@@ -641,7 +964,7 @@ index 81c5449..355b828 100644
      );
    }
  
-@@ -466,15 +466,29 @@ class _HomePageState extends State<HomePage> with WindowListener {
+@@ -466,15 +467,29 @@ class _HomePageState extends State<HomePage> with WindowListener {
        ),
      );
  
@@ -680,7 +1003,7 @@ index 81c5449..355b828 100644
      }
    }
  
-@@ -679,11 +693,11 @@ class _HomePageState extends State<HomePage> with WindowListener {
+@@ -679,11 +694,11 @@ class _HomePageState extends State<HomePage> with WindowListener {
      try {
        await vntManager.create(config, receivePort.sendPort);
      } catch (e) {
@@ -694,7 +1017,7 @@ index 81c5449..355b828 100644
        ScaffoldMessenger.of(context).showSnackBar(
          SnackBar(
              content: Text(
-@@ -763,12 +777,9 @@ class _HomePageState extends State<HomePage> with WindowListener {
+@@ -763,12 +778,9 @@ class _HomePageState extends State<HomePage> with WindowListener {
            title: Text('是否删除配置[${_configs[index].configName}]'),
            actions: [
              TextButton(
@@ -709,7 +1032,130 @@ index 81c5449..355b828 100644
                },
                style: TextButton.styleFrom(
                  foregroundColor: Colors.white,
-@@ -992,8 +1003,10 @@ Future<void> copyAppropriateDll() async {
+@@ -795,6 +807,86 @@ class _HomePageState extends State<HomePage> with WindowListener {
+     );
+   }
+ 
++  void _transferNotice(String text) {
++    if (mounted) {
++      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
++    }
++  }
++
++  Future<void> _exportConfigs(List<NetworkConfig> profiles) async {
++    final includeSecrets = await showDialog<bool>(
++      context: context,
++      builder: (context) => AlertDialog(
++        title: Text('导出 ${profiles.length} 条配置'),
++        content: const Text('脱敏导出不含房间 Token 和加密密码。完整文件包含明文凭据，请妥善保管。'),
++        actions: [
++          TextButton(onPressed: () => Navigator.pop(context), child: const Text('取消')),
++          TextButton(onPressed: () => Navigator.pop(context, true), child: const Text('包含敏感凭据')),
++          FilledButton(onPressed: () => Navigator.pop(context, false), child: const Text('脱敏导出')),
++        ],
++      ),
++    );
++    if (includeSecrets == null || !mounted) return;
++    try {
++      final path = await ConfigurationTransfer.chooseFile(save: true);
++      if (path == null) return;
++      final text = ConfigurationTransfer.export(profiles, includeSecrets: includeSecrets);
++      await ConfigurationTransfer.writeFile(path, text);
++      _transferNotice('配置已导出。');
++    } catch (_) {
++      _transferNotice('无法写入导出文件，请检查目标目录权限。');
++    }
++  }
++
++  Future<void> _importConfigs() async {
++    try {
++      final path = await ConfigurationTransfer.chooseFile(save: false);
++      if (path == null) return;
++      final profiles = ConfigurationTransfer.parse(await ConfigurationTransfer.readFile(path));
++      final changed = profiles.any((profile) => profile.bindingMode == BindingMode.named)
++          ? ConfigurationTransfer.adaptAdapters(profiles, await PhysicalNetwork.list())
++          : <String>[];
++      if (!mounted) return;
++      final strategy = await showDialog<ImportStrategy>(
++        context: context,
++        builder: (context) => AlertDialog(
++          title: Text('导入 ${profiles.length} 条配置'),
++          content: SingleChildScrollView(
++            child: Text([
++              '合并会为重名配置加后缀。覆盖和全量替换会先备份现有配置。',
++              if (changed.isNotEmpty) '以下配置找不到原网卡，将改为自动绑定：${changed.join('、')}',
++              if (profiles.any((profile) => profile.token.isEmpty))
++                '脱敏配置可保存为草稿，连接前请补填凭据。',
++            ].join('\n\n')),
++          ),
++          actions: [
++            TextButton(onPressed: () => Navigator.pop(context), child: const Text('取消')),
++            TextButton(onPressed: () => Navigator.pop(context, ImportStrategy.replace), child: const Text('全量替换')),
++            TextButton(onPressed: () => Navigator.pop(context, ImportStrategy.overwrite), child: const Text('覆盖同名')),
++            FilledButton(onPressed: () => Navigator.pop(context, ImportStrategy.merge), child: const Text('合并')),
++          ],
++        ),
++      );
++      if (strategy == null || !mounted) return;
++      if (strategy != ImportStrategy.merge && vntManager.hasConnection()) {
++        _transferNotice('请先断开当前连接，再执行覆盖或全量替换。');
++        return;
++      }
++      final next = ConfigurationTransfer.combine(_configs, profiles, strategy);
++      if (await _saveProfiles(next)) {
++        _transferNotice(changed.isEmpty
++            ? '已导入 ${profiles.length} 条配置。'
++            : '已导入 ${profiles.length} 条配置，${changed.length} 条已改为自动绑定。');
++      }
++    } on FormatException catch (error) {
++      _transferNotice(error.message);
++    } on BindingError catch (error) {
++      _transferNotice(error.message);
++    } catch (_) {
++      _transferNotice('未能导入配置，请检查文件访问权限。');
++    }
++  }
++
+   _showConfigDialog(NetworkConfig config) {
+     var conf = json2yaml(config.toJsonSimple());
+     showDialog(
+@@ -825,6 +917,22 @@ class _HomePageState extends State<HomePage> with WindowListener {
+             style: const TextStyle(fontSize: 16, color: Colors.white)),
+         backgroundColor: Colors.teal,
+         actions: [
++          if (DataPersistence.usesDesktopStore)
++            PopupMenuButton<String>(
++              tooltip: '导入或导出配置',
++              icon: const Icon(Icons.import_export, color: Colors.white),
++              onSelected: (action) {
++                if (action == 'import') {
++                  _importConfigs();
++                } else {
++                  _exportConfigs([..._configs]);
++                }
++              },
++              itemBuilder: (context) => [
++                const PopupMenuItem(value: 'import', child: Text('导入 JSON 配置')),
++                PopupMenuItem(value: 'export', enabled: _configs.isNotEmpty, child: const Text('导出全部配置')),
++              ],
++            ),
+           Padding(
+               padding: const EdgeInsets.symmetric(horizontal: 8.0),
+               child: Tooltip(
+@@ -923,6 +1031,12 @@ class _HomePageState extends State<HomePage> with WindowListener {
+                     trailing: Row(
+                       mainAxisSize: MainAxisSize.min,
+                       children: [
++                        if (DataPersistence.usesDesktopStore)
++                          IconButton(
++                            tooltip: '导出此配置',
++                            icon: const Icon(Icons.file_download_outlined),
++                            onPressed: () => _exportConfigs([item]),
++                          ),
+                         Padding(
+                             padding: const EdgeInsets.only(right: 3.0),
+                             child: Tooltip(
+@@ -992,8 +1106,10 @@ Future<void> copyAppropriateDll() async {
        throw UnsupportedError('Unsupported architecture: $arch');
    }
  
@@ -1245,3 +1691,111 @@ index 7fc2e12..734e590 100644
          // 转换 in_ips
          let mut in_ips: Vec<(u32, u32, Ipv4Addr)> = Vec::with_capacity(vnt_config.in_ips.len());
          for (a, b, ip_str) in vnt_config.in_ips {
+diff --git a/test/desktop_config_test.dart b/test/desktop_config_test.dart
+new file mode 100644
+index 0000000..ff84dfd
+--- /dev/null
++++ b/test/desktop_config_test.dart
+@@ -0,0 +1,102 @@
++import 'dart:convert';
++import 'dart:io';
++
++import 'package:flutter_test/flutter_test.dart';
++import 'package:shared_preferences/shared_preferences.dart';
++import 'package:vnt_app/config_transfer.dart';
++import 'package:vnt_app/desktop_config_store.dart';
++import 'package:vnt_app/network_config.dart';
++import 'package:vnt_app/physical_network.dart';
++
++Map<String, dynamic> profileFixture() => {
++  'itemKey': 'legacy-id',
++  'config_name': '校园网',
++  'token': 'fixture-token',
++  'name': 'test-device',
++  'ip': '',
++  'server_address': 'wss://example.invalid:443/vnt',
++  'stun_server': <String>[],
++  'in_ips': <String>[],
++  'out_ips': <String>[],
++  'mapping': <String>[],
++  'password': 'fixture-password',
++  'server_encrypt': true,
++  'tcp': 'WSS',
++  'finger': false,
++  'cipher_model': 'xor',
++  'device_id': 'legacy-device-id',
++  'device_name': '',
++  'mtu': 1410,
++  'ports': <int>[],
++  'first_latency': false,
++  'no_proxy': false,
++  'dns': <String>[],
++  'packet_loss': 0,
++  'packet_delay': 0,
++  'punch_model': 'all',
++  'use_channel': 'all',
++  'local_ipv4': '192.0.2.15',
++};
++
++void main() {
++  TestWidgetsFlutterBinding.ensureInitialized();
++
++  test('legacy protocol and manual IPv4 survive migration', () {
++    final profile = NetworkConfig.fromJson(profileFixture());
++    expect(profile.protocol, 'WSS');
++    expect(profile.bindingMode, BindingMode.fixed);
++    expect(profile.toJson()['protocol'], 'WSS');
++  });
++
++  test('transfer redacts values and preserves other network fields', () {
++    final profile = NetworkConfig.fromJson(profileFixture())
++      ..bindingMode = BindingMode.named
++      ..bindingAdapter = 'WLAN';
++    final encoded = ConfigurationTransfer.export([profile], includeSecrets: false);
++    expect(encoded, isNot(contains('fixture-token')));
++    expect(encoded, isNot(contains('fixture-password')));
++    final parsed = ConfigurationTransfer.parse(encoded);
++    expect(ConfigurationTransfer.adaptAdapters(parsed, [
++      const PhysicalAdapter('en0', 'en0 (Wi-Fi)', 1, ['192.0.2.20'], 1),
++    ]), ['校园网']);
++    expect(parsed.single.bindingMode, BindingMode.automatic);
++    expect(parsed.single.encryptionAlgorithm, 'xor');
++    expect(parsed.single.serverAddress, profile.serverAddress);
++    final complete = ConfigurationTransfer.parse(
++      ConfigurationTransfer.export([profile], includeSecrets: true),
++    );
++    expect(complete.single.groupPassword, 'fixture-password');
++    expect(complete.single.token, 'fixture-token');
++    expect(complete.single.serverAddress, profile.serverAddress);
++  });
++
++  test('an invalid import never returns a partially parsed batch', () {
++    final valid = NetworkConfig.fromJson(profileFixture());
++    final invalid = NetworkConfig.fromJson(profileFixture())..ports = [65536];
++    final text = ConfigurationTransfer.export([valid, invalid], includeSecrets: true);
++    expect(() => ConfigurationTransfer.parse(text), throwsFormatException);
++  });
++
++  test('backup rotation and failed parsing preserve the existing config', () async {
++    final temporary = await Directory.systemTemp.createTemp('vntapp-config-test-');
++    addTearDown(() => temporary.delete(recursive: true));
++    SharedPreferences.setMockInitialValues({
++      'data-key': [jsonEncode(profileFixture())],
++      'vnt-unique-id-key': 'legacy-device-id',
++    });
++    final store = DesktopConfigStore(Directory('${temporary.path}/VntApp'),
++        probeLegacyFiles: false);
++    final migrated = await store.read();
++    expect((migrated['profiles'] as List).single['itemKey'], 'legacy-id');
++    for (var index = 0; index < 7; index++) {
++      await store.update((doc) => doc['global_settings']['default-key'] = '$index');
++      await Future<void>.delayed(const Duration(milliseconds: 2));
++    }
++    final backups = await Directory('${store.directory.path}/backups').list().toList();
++    expect(backups.length, DesktopConfigStore.backupCount);
++    final live = File('${store.directory.path}/config.json');
++    await live.writeAsString('{');
++    await expectLater(store.update((doc) => doc.clear()), throwsFormatException);
++    expect(await live.readAsString(), '{');
++  });
++}
