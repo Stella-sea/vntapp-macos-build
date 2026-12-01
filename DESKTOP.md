@@ -76,7 +76,9 @@ Use a non-production profile for a manual acceptance check:
 1. Update over an old installation. Confirm the profiles, default profile,
    connection options, and device identifier still match.
 2. On macOS, cancel an elevation request, then authorize on retry. Confirm the
-   window appears, connects, hides to the tray, and disconnects when quitting.
+   elevated window appears without a second Dock icon. Confirm that it
+   connects, can be hidden and reopened from the menu bar, and disconnects
+   when quitting.
 3. Open the network binding section. Check that the proxy TUN is absent from
    the physical adapter list. Connect with the proxy TUN running and inspect
    the core log's interface and IPv4. Capture STUN/P2P on the reported adapter.

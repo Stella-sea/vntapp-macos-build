@@ -1818,6 +1818,25 @@ index 5093b86..d289c57 100644
        uiCall.send(info);
      }, stopFn: () {
        uiCall.send('stop');
+diff --git a/macos/Runner/MainFlutterWindow.swift b/macos/Runner/MainFlutterWindow.swift
+index 3cc05eb..4db2acf 100644
+--- a/macos/Runner/MainFlutterWindow.swift
++++ b/macos/Runner/MainFlutterWindow.swift
+@@ -1,8 +1,14 @@
+ import Cocoa
++import Darwin
+ import FlutterMacOS
+ 
+ class MainFlutterWindow: NSWindow {
+   override func awakeFromNib() {
++    // The original instance keeps its Dock icon until the elevated window is ready.
++    if geteuid() == 0 && ProcessInfo.processInfo.environment["VNT_READY_TOKEN"] != nil {
++      NSApplication.shared.setActivationPolicy(.accessory)
++    }
++
+     let flutterViewController = FlutterViewController()
+     let windowFrame = self.frame
+     self.contentViewController = flutterViewController
 diff --git a/rust/src/api/vnt_api.rs b/rust/src/api/vnt_api.rs
 index 7fc2e12..557d77c 100644
 --- a/rust/src/api/vnt_api.rs
