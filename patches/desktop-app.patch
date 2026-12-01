@@ -1,9 +1,9 @@
 diff --git a/lib/config_transfer.dart b/lib/config_transfer.dart
 new file mode 100644
-index 0000000..03ebef9
+index 0000000..d675433
 --- /dev/null
 +++ b/lib/config_transfer.dart
-@@ -0,0 +1,310 @@
+@@ -0,0 +1,315 @@
 +import 'dart:convert';
 +import 'dart:io';
 +
@@ -30,6 +30,11 @@ index 0000000..03ebef9
 +      'profiles': profiles.map((profile) {
 +        final config = profile.toJson();
 +        if (!includeSecrets) {
++          final oldDefault = profile.token.trim();
++          if (oldDefault.isNotEmpty &&
++              profile.configName == (oldDefault.length > 6 ? oldDefault.substring(0, 6) : oldDefault)) {
++            config['config_name'] = '组网配置';
++          }
 +          config['token'] = '';
 +          config['password'] = '';
 +          // Endpoint URLs can also carry authentication in userinfo or query strings.
@@ -279,7 +284,7 @@ index 0000000..03ebef9
 +
 +const _windowsPicker = r'''
 +$ErrorActionPreference = 'Stop'
-+[Console]::OutputEncoding = New-Object Text.UTF8Encoding($false)
++[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 +Add-Type -AssemblyName System.Windows.Forms
 +if ($save) {
 +  $dialog = New-Object System.Windows.Forms.SaveFileDialog
@@ -315,10 +320,10 @@ index 0000000..03ebef9
 +rename($temporary, $path) or die "replace export";
 +''';
 diff --git a/lib/data_persistence.dart b/lib/data_persistence.dart
-index 7498dc7..f28b887 100644
+index 7498dc7..dd86bf9 100644
 --- a/lib/data_persistence.dart
 +++ b/lib/data_persistence.dart
-@@ -1,104 +1,138 @@
+@@ -1,104 +1,139 @@
 +import 'dart:convert';
 +import 'dart:io';
 +
@@ -442,12 +447,12 @@ index 7498dc7..f28b887 100644
 -  Future<void> saveAutoStart(bool autoStart) async {
 -    final prefs = await SharedPreferences.getInstance();
 -    prefs.setBool('is-auto-start', autoStart);
-+  Future<void> _saveAll(Map<String, Object> values) async {
++  Future<void> _saveAll(Map<String, Object> values, {bool backup = true}) async {
 +    if (usesDesktopStore) {
 +      final store = await desktopStore();
 +      await store.update((document) {
 +        (document['global_settings'] as Map<String, dynamic>).addAll(values);
-+      });
++      }, backup: backup);
 +    } else {
 +      final prefs = await SharedPreferences.getInstance();
 +      for (final entry in values.entries) {
@@ -500,7 +505,8 @@ index 7498dc7..f28b887 100644
 -    return prefs.getString('default-key');
 +  Future<void> saveWindowSize(Size size) async {
 +    if (size.width == 600 && size.height == 700) return;
-+    await _saveAll({'window-width': size.width, 'window-height': size.height});
++    await _saveAll({'window-width': size.width, 'window-height': size.height},
++        backup: false);
    }
  
 -  Future<void> saveDefaultKey(String defaultKey) async {
@@ -532,10 +538,10 @@ index 7498dc7..f28b887 100644
  }
 diff --git a/lib/desktop_config_store.dart b/lib/desktop_config_store.dart
 new file mode 100644
-index 0000000..d25e77c
+index 0000000..252da3d
 --- /dev/null
 +++ b/lib/desktop_config_store.dart
-@@ -0,0 +1,378 @@
+@@ -0,0 +1,379 @@
 +import 'dart:convert';
 +import 'dart:io';
 +
@@ -599,13 +605,14 @@ index 0000000..d25e77c
 +        return decode(await _loadOrMigrate());
 +      });
 +
-+  Future<void> update(void Function(Map<String, dynamic>) change) =>
++  Future<void> update(void Function(Map<String, dynamic>) change,
++          {bool backup = true}) =>
 +      lock.synchronized(() async {
 +        final previous = await _loadOrMigrate();
 +        final document = decode(previous);
 +        change(document);
 +        final next = const JsonEncoder.withIndent('  ').convert(document);
-+        if (next != previous) await _replace(previous, next);
++        if (next != previous) await _replace(previous, next, backup: backup);
 +      });
 +
 +  static Map<String, dynamic> decode(String content) {
@@ -642,10 +649,10 @@ index 0000000..d25e77c
 +            key: legacy[key] ?? legacy['flutter.$key'],
 +      },
 +      if (Platform.isMacOS && probeLegacyFiles)
-+        'checked_root_legacy': macUsername != null,
++        'checked_root_legacy': false,
 +    });
 +    await _replace(null, next);
-+    return next;
++    return macUsername == null ? next : _mergeRootLegacy(next);
 +  }
 +
 +  static List<Map<String, dynamic>> _legacyProfiles(Map<String, dynamic> legacy) {
@@ -771,12 +778,12 @@ index 0000000..d25e77c
 +    }
 +  }
 +
-+  Future<void> _replace(String? previous, String next) async {
++  Future<void> _replace(String? previous, String next, {bool backup = true}) async {
 +    final stamp = DateTime.now().toUtc().toIso8601String().replaceAll(':', '-');
 +    if (Platform.isMacOS) {
 +      final process = await _macProcess('write');
 +      final output = process.stdout.drain<void>();
-+      process.stdin.add(utf8.encode(jsonEncode([previous, next, stamp])));
++      process.stdin.add(utf8.encode(jsonEncode([previous, next, stamp, backup])));
 +      await process.stdin.close();
 +      await output;
 +      final status = await process.exitCode;
@@ -793,12 +800,12 @@ index 0000000..d25e77c
 +        throw StateError('配置已被其他实例修改，请重新打开后再保存');
 +      }
 +      final backups = Directory('${directory.path}/backups');
-+      if (previous != null) {
++      if (backup && previous != null) {
 +        await backups.create();
 +        await atomicWrite(File('${backups.path}/$stamp.json'), previous);
 +      }
 +      await atomicWrite(_file, next);
-+      if (previous != null) {
++      if (backup && previous != null) {
 +        final entries = await backups.list().where((entry) => entry is File &&
 +            RegExp(r'[/\\]\d{4}-\d{2}-\d{2}T[\d.-]+Z\.json$').hasMatch(entry.path)).toList();
 +        entries.sort((a, b) => b.path.compareTo(a.path));
@@ -888,7 +895,7 @@ index 0000000..d25e77c
 +flock($lock, LOCK_EX) or die "lock config";
 +binmode STDIN;
 +local $/;
-+my ($previous, $next, $stamp) = @{decode_json(<STDIN>)};
++my ($previous, $next, $stamp, $backup) = @{decode_json(<STDIN>)};
 +my $current = read_config($path);
 +exit 4 if defined($previous) != defined($current)
 +    || (defined($previous) && encode('UTF-8', $previous) ne $current);
@@ -903,19 +910,19 @@ index 0000000..d25e77c
 +    rename($temporary, $target) or die "replace config";
 +}
 +my $backups = "$dir/backups";
-+if (defined $previous) {
++if ($backup && defined $previous) {
 +    make_path($backups);
 +    atomic_write($backups, "$backups/$stamp.json", $previous);
 +}
 +atomic_write($dir, $path, $next);
-+if (defined $previous && opendir(my $entries, $backups)) {
++if ($backup && defined $previous && opendir(my $entries, $backups)) {
 +    my @names = sort { $b cmp $a }
 +        grep { /^\d{4}-\d{2}-\d{2}T[\d.-]+Z\.json$/ } readdir($entries);
 +    unlink(map { "$backups/$_" } @names[$keep .. $#names]) if @names > $keep;
 +}
 +''';
 diff --git a/lib/main.dart b/lib/main.dart
-index 81c5449..d20c74a 100644
+index 81c5449..41df0d2 100644
 --- a/lib/main.dart
 +++ b/lib/main.dart
 @@ -7,7 +7,9 @@ import 'connected_page.dart';
@@ -1077,7 +1084,16 @@ index 81c5449..d20c74a 100644
      }
    }
  
-@@ -648,12 +668,12 @@ class _HomePageState extends State<HomePage> with WindowListener {
+@@ -602,6 +622,8 @@ class _HomePageState extends State<HomePage> with WindowListener {
+             SnackBar(content: Text('VNT服务停止[$configName]')),
+           );
+         }
++      } else if (msg == 'physical-binding-fallback') {
++        _transferNotice('指定物理网卡不可用，正在尝试使用其他物理网卡。');
+       } else if (msg is RustErrorInfo) {
+         if (onece) {
+           //没成功就失败的，就断开不重试了
+@@ -648,12 +670,12 @@ class _HomePageState extends State<HomePage> with WindowListener {
              final rawMsg = msg.msg ?? '';
              final isPermError = rawMsg.contains('PermissionDenied') ||
                  rawMsg.contains('Operation not permitted') ||
@@ -1092,12 +1108,13 @@ index 81c5449..d20c74a 100644
                  action: isPermError
                      ? SnackBarAction(
                          label: '管理员重启',
-@@ -679,11 +699,11 @@ class _HomePageState extends State<HomePage> with WindowListener {
+@@ -679,11 +701,12 @@ class _HomePageState extends State<HomePage> with WindowListener {
      try {
        await vntManager.create(config, receivePort.sendPort);
      } catch (e) {
 -      debugPrint('dart catch e: $e');
 +      debugPrint('VntApp connection initialization failed');
++      receivePort.close();
        if (!mounted) return;
  
        Navigator.of(context).popUntil((route) => route.isFirst);
@@ -1106,7 +1123,7 @@ index 81c5449..d20c74a 100644
        ScaffoldMessenger.of(context).showSnackBar(
          SnackBar(
              content: Text(
-@@ -763,12 +783,9 @@ class _HomePageState extends State<HomePage> with WindowListener {
+@@ -763,12 +786,9 @@ class _HomePageState extends State<HomePage> with WindowListener {
            title: Text('是否删除配置[${_configs[index].configName}]'),
            actions: [
              TextButton(
@@ -1121,7 +1138,7 @@ index 81c5449..d20c74a 100644
                },
                style: TextButton.styleFrom(
                  foregroundColor: Colors.white,
-@@ -795,6 +812,86 @@ class _HomePageState extends State<HomePage> with WindowListener {
+@@ -795,6 +815,87 @@ class _HomePageState extends State<HomePage> with WindowListener {
      );
    }
  
@@ -1186,7 +1203,8 @@ index 81c5449..d20c74a 100644
 +        ),
 +      );
 +      if (strategy == null || !mounted) return;
-+      if (strategy != ImportStrategy.merge && vntManager.hasConnection()) {
++      if (strategy != ImportStrategy.merge &&
++          (vntManager.hasConnection() || vntManager.isConnecting())) {
 +        _transferNotice('请先断开当前连接，再执行覆盖或全量替换。');
 +        return;
 +      }
@@ -1208,7 +1226,7 @@ index 81c5449..d20c74a 100644
    _showConfigDialog(NetworkConfig config) {
      var conf = json2yaml(config.toJsonSimple());
      showDialog(
-@@ -825,6 +922,22 @@ class _HomePageState extends State<HomePage> with WindowListener {
+@@ -825,6 +926,22 @@ class _HomePageState extends State<HomePage> with WindowListener {
              style: const TextStyle(fontSize: 16, color: Colors.white)),
          backgroundColor: Colors.teal,
          actions: [
@@ -1231,7 +1249,7 @@ index 81c5449..d20c74a 100644
            Padding(
                padding: const EdgeInsets.symmetric(horizontal: 8.0),
                child: Tooltip(
-@@ -923,6 +1036,12 @@ class _HomePageState extends State<HomePage> with WindowListener {
+@@ -923,6 +1040,12 @@ class _HomePageState extends State<HomePage> with WindowListener {
                      trailing: Row(
                        mainAxisSize: MainAxisSize.min,
                        children: [
@@ -1244,7 +1262,7 @@ index 81c5449..d20c74a 100644
                          Padding(
                              padding: const EdgeInsets.only(right: 3.0),
                              child: Tooltip(
-@@ -992,8 +1111,10 @@ Future<void> copyAppropriateDll() async {
+@@ -992,8 +1115,10 @@ Future<void> copyAppropriateDll() async {
        throw UnsupportedError('Unsupported architecture: $arch');
    }
  
@@ -1258,7 +1276,7 @@ index 81c5449..d20c74a 100644
    await sourceFile.copy(dllFile.path);
  }
 diff --git a/lib/network_config.dart b/lib/network_config.dart
-index f239373..4f1b452 100644
+index f239373..91e1144 100644
 --- a/lib/network_config.dart
 +++ b/lib/network_config.dart
 @@ -1,3 +1,5 @@
@@ -1306,22 +1324,24 @@ index f239373..4f1b452 100644
      };
    }
  
-@@ -142,7 +153,7 @@ class NetworkConfig {
+@@ -142,7 +153,8 @@ class NetworkConfig {
        portMappings: List<String>.from(json['mapping']),
        groupPassword: json['password'],
        isServerEncrypted: json['server_encrypt'],
 -      protocol: json['protocol'] ?? 'UDP',
-+      protocol: json['protocol'] ?? (json['tcp'] is String ? json['tcp'] : 'UDP'),
++      protocol: json['protocol'] ??
++          (json['tcp'] is String ? json['tcp'] : (json['tcp'] == true ? 'TCP' : 'UDP')),
        dataFingerprintVerification: json['finger'],
        encryptionAlgorithm: json['cipher_model'],
        deviceID: json['device_id'],
-@@ -152,13 +163,19 @@ class NetworkConfig {
+@@ -152,13 +164,19 @@ class NetworkConfig {
        firstLatency: json['first_latency'],
        noInIpProxy: json['no_proxy'],
        dns: List<String>.from(json['dns']),
 -      simulatedPacketLossRate: json['packet_loss'],
-+      simulatedPacketLossRate: (json['packet_loss'] as num).toDouble(),
-       simulatedLatency: json['packet_delay'],
+-      simulatedLatency: json['packet_delay'],
++      simulatedPacketLossRate: (json['packet_loss'] as num?)?.toDouble() ?? 0,
++      simulatedLatency: json['packet_delay'] ?? 0,
        punchModel: json['punch_model'],
        useChannelType: json['use_channel'],
        compressor: json['compressor'] ?? 'none',
@@ -1337,7 +1357,7 @@ index f239373..4f1b452 100644
    }
  }
 diff --git a/lib/network_config_input_page.dart b/lib/network_config_input_page.dart
-index afbe7de..a2077d4 100644
+index afbe7de..fb5513a 100644
 --- a/lib/network_config_input_page.dart
 +++ b/lib/network_config_input_page.dart
 @@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
@@ -1392,7 +1412,27 @@ index afbe7de..a2077d4 100644
      setState(() {
        _deviceIDController.text = uniqueId;
      });
-@@ -231,7 +244,12 @@ class _NetworkConfigInputPageState extends State<NetworkConfigInputPage> {
+@@ -167,16 +180,12 @@ class _NetworkConfigInputPageState extends State<NetworkConfigInputPage> {
+   void _submitForm() {
+     if (_formKey.currentState!.validate()) {
+       var name = _nameController.text.trim();
+-      var groupNumber = _groupNumberController.text.trim();
+       if (name.isEmpty) {
+-        if (groupNumber.length > 6) {
+-          name = groupNumber.substring(0, 6);
+-        } else {
+-          name = groupNumber;
+-        }
++        name = '组网配置';
+       }
+       NetworkConfig config = NetworkConfig(
+-        itemKey: DateTime.now().millisecondsSinceEpoch.toString(),
++        itemKey: widget.config?.itemKey ??
++            DateTime.now().millisecondsSinceEpoch.toString(),
+         configName: name,
+         token: _groupNumberController.text,
+         deviceName: _deviceNameController.text,
+@@ -231,7 +240,12 @@ class _NetworkConfigInputPageState extends State<NetworkConfigInputPage> {
          compressor:
              '$_compressionMethod${_compressionMethod == 'zstd' ? ',$_compressionLevel' : ''}',
          allowWg: _allowWg == 'FALSE' ? false : true,
@@ -1406,7 +1446,7 @@ index afbe7de..a2077d4 100644
        );
        Navigator.pop(context, config);
      } else {
-@@ -290,7 +308,7 @@ class _NetworkConfigInputPageState extends State<NetworkConfigInputPage> {
+@@ -290,7 +304,7 @@ class _NetworkConfigInputPageState extends State<NetworkConfigInputPage> {
              child: Column(
                children: [
                  CustomTooltipTextField(
@@ -1415,7 +1455,7 @@ index afbe7de..a2077d4 100644
                    labelText: '配置名称',
                    tooltipMessage: '(方便区分不同配置项，可填任意字符)',
                    maxLength: 10,
-@@ -580,18 +598,17 @@ class _NetworkConfigInputPageState extends State<NetworkConfigInputPage> {
+@@ -580,18 +594,17 @@ class _NetworkConfigInputPageState extends State<NetworkConfigInputPage> {
                          null,
                          false,
                        ),
@@ -1441,7 +1481,7 @@ index afbe7de..a2077d4 100644
                              return '请输入有效的 IPv4 地址';
                            }
                            return null;
-@@ -980,8 +997,75 @@ class _NetworkConfigInputPageState extends State<NetworkConfigInputPage> {
+@@ -980,8 +993,75 @@ class _NetworkConfigInputPageState extends State<NetworkConfigInputPage> {
          return null;
        },
      );
@@ -1520,10 +1560,10 @@ index afbe7de..a2077d4 100644
    if (input.startsWith(prefix)) {
 diff --git a/lib/physical_network.dart b/lib/physical_network.dart
 new file mode 100644
-index 0000000..f12db6e
+index 0000000..4a6f376
 --- /dev/null
 +++ b/lib/physical_network.dart
-@@ -0,0 +1,204 @@
+@@ -0,0 +1,215 @@
 +import 'dart:convert';
 +import 'dart:io';
 +
@@ -1588,7 +1628,8 @@ index 0000000..f12db6e
 +    return null;
 +  }
 +
-+  static Future<String?> resolve(NetworkConfig profile) async {
++  static Future<String?> resolve(NetworkConfig profile,
++      {void Function()? onFallback}) async {
 +    if (!supported) return profile.localIpv4.isEmpty ? null : profile.localIpv4;
 +    final adapters = await list();
 +    PhysicalAdapter? selected;
@@ -1611,7 +1652,7 @@ index 0000000..f12db6e
 +          throw const BindingError('指定物理网卡已断开、不可用或没有有效 IPv4，请重选网卡。');
 +        }
 +        selected = null;
-+        stdout.writeln('指定物理网卡不可用，尝试自动选择其他物理网卡');
++        onFallback?.call();
 +      }
 +    }
 +    if (selected == null) {
@@ -1659,6 +1700,7 @@ index 0000000..f12db6e
 +
 +  static Future<List<PhysicalAdapter>> _macos() async {
 +    final hardware = await _run('/usr/sbin/networksetup', ['-listallhardwareports']);
++    final serviceOrder = await _run('/usr/sbin/networksetup', ['-listnetworkserviceorder']);
 +    final routes = await _run('/usr/sbin/netstat', ['-rn', '-f', 'inet']);
 +    final interfaces = await NetworkInterface.list(type: InternetAddressType.IPv4);
 +    final order = <String, int>{};
@@ -1674,11 +1716,20 @@ index 0000000..f12db6e
 +        .firstMatch(primary.stdout.toString())?.group(1);
 +    if (preferred != null && order.containsKey(preferred)) order[preferred] = -1;
 +    final adapters = <PhysicalAdapter>[];
++    final serviceNames = {
++      for (final service in RegExp(
++        r'^\(\d+\)\s+([^\r\n]+)\r?\n\(Hardware Port: [^\r\n]+, Device: ([^\r\n)]+)\)',
++        multiLine: true,
++      ).allMatches(serviceOrder))
++        service.group(2)!: service.group(1)!,
++    };
 +    final ports = RegExp(r'Hardware Port: ([^\r\n]+)\r?\nDevice: ([^\r\n]+)');
 +    for (final port in ports.allMatches(hardware)) {
-+      final label = port.group(1)!;
 +      final id = port.group(2)!;
-+      if (_virtual.hasMatch('$id $label') || adapters.any((nic) => nic.id == id)) {
++      final hardwareName = port.group(1)!;
++      final label = serviceNames[id] ?? hardwareName;
++      if (_virtual.hasMatch('$id $label $hardwareName') ||
++          adapters.any((nic) => nic.id == id)) {
 +        continue;
 +      }
 +      final matches = interfaces.where((nic) => nic.name == id);
@@ -1700,7 +1751,7 @@ index 0000000..f12db6e
 +
 +const _windowsInventory = r'''
 +$ErrorActionPreference = 'Stop'
-+[Console]::OutputEncoding = New-Object Text.UTF8Encoding($false)
++[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 +$routes = @(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue)
 +$result = @(foreach ($adapter in Get-NetAdapter -Physical) {
 +  $index = $adapter.ifIndex
@@ -1729,7 +1780,7 @@ index 0000000..f12db6e
 +ConvertTo-Json -InputObject $result -Depth 4 -Compress
 +''';
 diff --git a/lib/vnt/vnt_manager.dart b/lib/vnt/vnt_manager.dart
-index 5093b86..6ad254c 100644
+index 5093b86..d289c57 100644
 --- a/lib/vnt/vnt_manager.dart
 +++ b/lib/vnt/vnt_manager.dart
 @@ -7,6 +7,7 @@ import 'dart:typed_data';
@@ -1740,18 +1791,19 @@ index 5093b86..6ad254c 100644
  import 'package:vnt_app/src/rust/api/vnt_api.dart';
  import 'package:vnt_app/utils/ip_utils.dart';
  
-@@ -22,6 +23,10 @@ class VntBox {
+@@ -22,6 +23,11 @@ class VntBox {
      required this.networkConfig,
    });
    static Future<VntBox> create(NetworkConfig config, SendPort uiCall) async {
 +    if (config.token.trim().isEmpty) {
 +      throw const BindingError('请先在配置中填写房间 Token。');
 +    }
-+    final localIpv4 = await PhysicalNetwork.resolve(config);
++    final localIpv4 = await PhysicalNetwork.resolve(config,
++        onFallback: () => uiCall.send('physical-binding-fallback'));
      var vntConfig = VntConfig(
          tap: false,
          token: config.token,
-@@ -53,7 +58,7 @@ class VntBox {
+@@ -53,7 +59,7 @@ class VntBox {
          portMappingList: config.portMappings,
          compressor: config.compressor.isEmpty ? 'none' : config.compressor,
          allowWireGuard: config.allowWg,
@@ -1760,7 +1812,7 @@ index 5093b86..6ad254c 100644
      var vntCall = VntApiCallback(successFn: () {
        uiCall.send('success');
      }, createTunFn: (info) {
-@@ -79,7 +84,7 @@ class VntBox {
+@@ -79,7 +85,7 @@ class VntBox {
      }, peerClientListFn: (info) {
        // uiCall.send(info);
      }, errorFn: (info) {
