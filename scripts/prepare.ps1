@@ -20,8 +20,12 @@ if ((git -C $app rev-parse HEAD) -ne '4e7356d7e499325fd00a9e178faebac384a0652e' 
     throw 'Unexpected VntApp or VNT core checkout'
 }
 
+Apply-Patch $app 'r6-dart.patch'
+if (Test-Path (Join-Path $patches 'desktop-app.patch')) {
+    Apply-Patch $app 'desktop-app.patch'
+    Apply-Patch $core 'desktop-core.patch'
+}
 if ($Platform -eq 'macos') {
-    Apply-Patch $app 'r6-dart.patch'
     /usr/libexec/PlistBuddy -c 'Delete :com.apple.security.app-sandbox' `
         (Join-Path $app 'macos/Runner/Release.entitlements')
     if ($LASTEXITCODE -ne 0) { throw 'Could not apply the r6 sandbox setting' }
@@ -45,5 +49,6 @@ $options = Join-Path $app 'rust/cargokit.yaml'
 [IO.File]::WriteAllText($options, @'
 cargo:
   release:
-    flags: ["--locked"]
+    extra_flags: ["--locked"]
 '@)
+Copy-Item (Join-Path $PSScriptRoot '../locks/pubspec.lock') (Join-Path $app 'pubspec.lock')

@@ -9,6 +9,7 @@ foreach ($required in @('vnt_app.exe', 'flutter_windows.dll', 'rust_lib_vnt_app.
         throw "Windows package is missing $required"
     }
 }
+Copy-Item (Join-Path $bundle 'dlls/amd64/wintun.dll') (Join-Path $bundle 'wintun.dll')
 
 # Include the app-local Visual C++ runtime for a standalone ZIP.
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
