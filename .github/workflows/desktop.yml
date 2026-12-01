@@ -71,7 +71,17 @@ jobs:
           if [[ -d test ]]; then flutter test; fi
       - name: Build application
         working-directory: app
-        run: flutter build ${{ matrix.platform }} --release --build-name=1.2.13 --build-number=${{ github.run_number }}
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          ARCH: ${{ matrix.arch }}
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          if [[ "$PLATFORM" == macos ]]; then
+            export XCODE_XCCONFIG_FILE="$RUNNER_TEMP/vntapp-arch.xcconfig"
+            printf 'ARCHS = %s\nONLY_ACTIVE_ARCH = NO\n' "$ARCH" > "$XCODE_XCCONFIG_FILE"
+          fi
+          flutter build "$PLATFORM" --release --build-name=1.2.13 --build-number="$BUILD_NUMBER"
       - name: Package Windows installer and ZIP
         if: matrix.platform == 'windows'
         shell: pwsh
@@ -84,10 +94,19 @@ jobs:
         run: |
           set -euo pipefail
           app=app/build/macos/Build/Products/Release/vnt_app.app
-          test -x "$app/Contents/MacOS/vnt_app"
-          find "$app/Contents" -type f -print0 | while IFS= read -r -d '' binary; do
-            if file -b "$binary" | grep 'Mach-O' > /dev/null; then
-              lipo "$binary" -verify_arch "$ARCH"
+          launcher="$app/Contents/MacOS/vnt_app"
+          test -x "$launcher"
+          lipo -archs "$launcher"
+          find "$app/Contents/MacOS" "$app/Contents/Frameworks" -type f -print0 |
+          while IFS= read -r -d '' binary; do
+            kind=$(file -b "$binary")
+            if [[ "$kind" == Mach-O* ]]; then
+              architectures=$(lipo -archs "$binary")
+              printf '%s: %s\n' "$binary" "$architectures"
+              if [[ " $architectures " != *" $ARCH "* ]]; then
+                printf 'Missing required %s architecture in %s\n' "$ARCH" "$binary" >&2
+                exit 1
+              fi
             fi
           done
           mkdir -p artifacts
