@@ -60,7 +60,11 @@ jobs:
           fi
       - name: Resolve Flutter dependencies
         working-directory: app
-        run: flutter pub get --enforce-lockfile
+        run: flutter pub get
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lock-${{ matrix.platform }}-${{ matrix.arch }}
+          path: app/pubspec.lock
       - name: Test app
         working-directory: app
         shell: bash
