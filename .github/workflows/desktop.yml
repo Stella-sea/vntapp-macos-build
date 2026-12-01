@@ -1,0 +1,100 @@
+name: VntApp desktop
+
+on:
+  push:
+    branches: [feature/vntapp-1.2.13-desktop]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2022
+            platform: windows
+            arch: x64
+          - runner: macos-15
+            platform: macos
+            arch: arm64
+          - runner: macos-15-intel
+            platform: macos
+            arch: x86_64
+    name: ${{ matrix.platform }} ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: vnt-dev/VntApp
+          ref: 4e7356d7e499325fd00a9e178faebac384a0652e
+          path: app
+      - uses: actions/checkout@v4
+        with:
+          repository: vnt-dev/vnt
+          ref: 13df028cd9e4eb178c83a966d8aa0207956c5b66
+          path: app/vnt-source
+      - name: Prepare pinned sources
+        shell: pwsh
+        run: ./scripts/prepare.ps1 -AppPath ./app -Platform ${{ matrix.platform }}
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.24.5'
+          channel: stable
+          cache: true
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Toolchain versions
+        shell: bash
+        run: |
+          flutter --version
+          rustc -Vv
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            xcodebuild -version
+            pod --version
+          else
+            cmake --version
+            "/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" -latest -property installationVersion
+          fi
+      - name: Resolve Flutter dependencies
+        working-directory: app
+        run: flutter pub get --enforce-lockfile
+      - name: Test app
+        working-directory: app
+        shell: bash
+        run: |
+          if [[ -d test ]]; then flutter test; fi
+      - name: Build application
+        working-directory: app
+        run: flutter build ${{ matrix.platform }} --release --build-name=1.2.13 --build-number=${{ github.run_number }}
+      - name: Package Windows installer and ZIP
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: ./scripts/package-windows.ps1
+      - name: Package macOS app and DMG
+        if: matrix.platform == 'macos'
+        shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          app=app/build/macos/Build/Products/Release/vnt_app.app
+          test -x "$app/Contents/MacOS/vnt_app"
+          find "$app/Contents" -type f -print0 | while IFS= read -r -d '' binary; do
+            if file -b "$binary" | grep 'Mach-O' > /dev/null; then
+              lipo -verify_arch "$ARCH" "$binary"
+            fi
+          done
+          mkdir -p artifacts
+          name="VntApp-1.2.13-macos-$ARCH"
+          ditto -c -k --keepParent "$app" "artifacts/$name-app.zip"
+          hdiutil create -volname "VntApp 1.2.13" -srcfolder "$app" -format UDZO "artifacts/$name.dmg"
+          hdiutil verify "artifacts/$name.dmg"
+          (cd artifacts && shasum -a 256 ./*.zip ./*.dmg > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VntApp-1.2.13-${{ matrix.platform }}-${{ matrix.arch }}
+          path: artifacts/
+          if-no-files-found: error
