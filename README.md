@@ -1,5 +1,8 @@
 # vntapp-macos-build
 
+See [desktop build and verification instructions](DESKTOP.md) for the
+Windows and macOS feature branch and its configuration format.
+
 Build harness for **VntApp 1.2.13** (Flutter) on **macOS Apple Silicon (arm64)** via GitHub Actions. Produces an unsigned `.dmg`.
 
 - Source: `vnt-dev/VntApp` @ tag `1.2.13` (checked out by the workflow).

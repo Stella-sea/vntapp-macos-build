@@ -1,8 +1,17 @@
 diff --git a/vnt/src/channel/socket/mod.rs b/vnt/src/channel/socket/mod.rs
-index 14052c2..72ab071 100644
+index 14052c2..ec98db5 100644
 --- a/vnt/src/channel/socket/mod.rs
 +++ b/vnt/src/channel/socket/mod.rs
-@@ -16,13 +16,32 @@ pub trait VntSocketTrait {
+@@ -1,7 +1,7 @@
+ use anyhow::{anyhow, Context};
+ use network_interface::{NetworkInterface, NetworkInterfaceConfig};
+ use socket2::Protocol;
+-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
++use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+ #[cfg(unix)]
+ pub use unix::*;
+ #[cfg(windows)]
+@@ -16,13 +16,44 @@ pub trait VntSocketTrait {
      fn set_ip_unicast_if(&self, _interface: &LocalInterface) -> anyhow::Result<()> {
          Ok(())
      }
@@ -33,10 +42,22 @@ index 14052c2..72ab071 100644
 +    pub fn is_explicit(&self) -> bool {
 +        self.source.is_some()
 +    }
++
++    pub fn local_ipv6(&self) -> Option<Ipv6Addr> {
++        if !self.is_explicit() {
++            return crate::nat::local_ipv6();
++        }
++        let interfaces = NetworkInterface::show().ok()?;
++        let interface = interfaces.iter().find(|nic| nic.index == self.index)?;
++        interface.addr.iter().find_map(|addr| match addr.ip() {
++            IpAddr::V6(ip) if ip.segments()[0] & 0xe000 == 0x2000 => Some(ip),
++            _ => None,
++        })
++    }
  }
  
  pub async fn connect_tcp(
-@@ -52,13 +71,20 @@ pub fn create_tcp(
+@@ -52,13 +83,20 @@ pub fn create_tcp(
      };
      if v4 {
          socket.set_ip_unicast_if(default_interface)?;
@@ -58,7 +79,7 @@ index 14052c2..72ab071 100644
      only_v6: bool,
      default_interface: &LocalInterface,
  ) -> anyhow::Result<socket2::Socket> {
-@@ -69,6 +95,11 @@ pub fn bind_udp_ops(
+@@ -69,6 +107,11 @@ pub fn bind_udp_ops(
              Some(Protocol::UDP),
          )?;
          socket.set_ip_unicast_if(default_interface)?;
@@ -70,7 +91,7 @@ index 14052c2..72ab071 100644
          socket
      } else {
          let socket = socket2::Socket::new(
-@@ -79,6 +110,10 @@ pub fn bind_udp_ops(
+@@ -79,6 +122,10 @@ pub fn bind_udp_ops(
          socket
              .set_only_v6(only_v6)
              .with_context(|| format!("set_only_v6 failed: {}", &addr))?;
@@ -81,7 +102,7 @@ index 14052c2..72ab071 100644
          socket
      };
      socket.set_nonblocking(true)?;
-@@ -100,8 +135,8 @@ pub fn get_interface(dest_ip: Ipv4Addr) -> anyhow::Result<LocalInterface> {
+@@ -100,8 +147,8 @@ pub fn get_interface(dest_ip: Ipv4Addr) -> anyhow::Result<LocalInterface> {
                  if ip == dest_ip {
                      return Ok(LocalInterface {
                          index: iface.index,
@@ -150,7 +171,7 @@ index a518178..e4a7951 100644
 +    Ok(LocalInterface { index, ..LocalInterface::default() })
  }
 diff --git a/vnt/src/channel/ws_channel.rs b/vnt/src/channel/ws_channel.rs
-index f786262..fda3eed 100644
+index f786262..0e08431 100644
 --- a/vnt/src/channel/ws_channel.rs
 +++ b/vnt/src/channel/ws_channel.rs
 @@ -9,6 +9,7 @@ use std::time::Duration;
@@ -161,7 +182,7 @@ index f786262..fda3eed 100644
  use tokio_tungstenite::tungstenite::{Error, Message};
  use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
  
-@@ -80,13 +81,35 @@ where
+@@ -80,13 +81,36 @@ where
      H: RecvChannelHandler,
  {
      let mut count = 0;
@@ -183,10 +204,11 @@ index f786262..fda3eed 100644
 +            let uri = request.uri();
 +            let host = uri.host().ok_or(Error::Io(std::io::Error::new(
 +                std::io::ErrorKind::InvalidInput, "WebSocket address has no host",
-+            )))?;
++            )))?.trim_matches(&['[', ']'][..]).to_owned();
 +            let port = uri.port_u16().unwrap_or(if uri.scheme_str() == Some("wss") { 443 } else { 80 });
 +            let mut last_error = std::io::Error::new(std::io::ErrorKind::NotFound, "WebSocket host has no address");
-+            for address in tokio::net::lookup_host((host.trim_matches(&['[', ']'][..]), port)).await? {
++            let addresses = tokio::net::lookup_host((host.as_str(), port)).await?;
++            for address in addresses {
 +                match crate::channel::socket::connect_tcp(address, interface).await {
 +                    Ok(stream) => return tokio_tungstenite::client_async_tls_with_config(
 +                        request, stream, None, None,
@@ -200,7 +222,7 @@ index f786262..fda3eed 100644
              Ok(rs) => break rs,
              Err(e) => {
                  if let Error::Http(res) = &e {
-@@ -98,19 +121,18 @@ where
+@@ -98,19 +122,18 @@ where
                      {
                          if let Some(v) = res.headers().get("Location") {
                              if let Ok(redirect) = v.to_str() {
@@ -224,7 +246,7 @@ index f786262..fda3eed 100644
      let (mut ws_write, ws_read) = ws.split();
      let (sender, mut receiver) = channel::<Vec<u8>>(100);
 diff --git a/vnt/src/core/conn.rs b/vnt/src/core/conn.rs
-index 248f8a8..1d04d37 100644
+index 248f8a8..b81c3c3 100644
 --- a/vnt/src/core/conn.rs
 +++ b/vnt/src/core/conn.rs
 @@ -97,7 +97,6 @@ impl VntInner {
@@ -247,6 +269,15 @@ index 248f8a8..1d04d37 100644
              //没有改变路由，不需要绑定网卡
              LocalInterface::default()
          } else {
+@@ -203,7 +205,7 @@ impl VntInner {
+             up_traffic_meter.clone(),
+             down_traffic_meter.clone(),
+         )?;
+-        let local_ipv6 = nat::local_ipv6();
++        let local_ipv6 = context.default_interface().local_ipv6();
+         let udp_ports = context.main_local_udp_port()?;
+         let tcp_port = tcp_listener.local_addr()?.port();
+         //nat检测工具
 diff --git a/vnt/src/handle/maintain/idle.rs b/vnt/src/handle/maintain/idle.rs
 index d610018..10db554 100644
 --- a/vnt/src/handle/maintain/idle.rs
@@ -260,3 +291,38 @@ index d610018..10db554 100644
          if let Err(e) = handshake.send(context, config.server_secret, current_device.connect_server)
          {
              log::warn!("{:?}", e);
+diff --git a/vnt/src/handle/maintain/re_nat_type.rs b/vnt/src/handle/maintain/re_nat_type.rs
+index ca6d29f..c7ed661 100644
+--- a/vnt/src/handle/maintain/re_nat_type.rs
++++ b/vnt/src/handle/maintain/re_nat_type.rs
+@@ -34,7 +34,7 @@ fn retrieve_nat_type0(
+                 } else {
+                     None
+                 };
+-                let local_ipv6 = nat::local_ipv6();
++                let local_ipv6 = context.default_interface().local_ipv6();
+                 match nat_test.re_test(local_ipv4, local_ipv6, context.default_interface()) {
+                     Ok(nat_info) => {
+                         log::info!("当前nat信息:{:?}", nat_info);
+diff --git a/vnt/src/handle/recv_data/server.rs b/vnt/src/handle/recv_data/server.rs
+index f1b9407..1fecab8 100644
+--- a/vnt/src/handle/recv_data/server.rs
++++ b/vnt/src/handle/recv_data/server.rs
+@@ -467,7 +467,7 @@ impl<Call: VntCallback, Device: DeviceWrite> ServerPacketHandler<Call, Device> {
+         context: &ChannelContext,
+     ) -> anyhow::Result<()> {
+         if current_device.status.online() {
+-            log::info!("已连接的不需要注册，{:?}", self.config_info);
++            log::info!("已连接的实例跳过重复注册");
+             return Ok(());
+         }
+         let token = self.config_info.token.clone();
+@@ -492,7 +492,7 @@ impl<Call: VntCallback, Device: DeviceWrite> ServerPacketHandler<Call, Device> {
+             false,
+             client_secret,
+         )?;
+-        log::info!("发送注册请求，{:?}", self.config_info);
++        log::info!("发送注册请求");
+         //注册请求只发送到默认通道
+         context.send_default(&response, current_device.connect_server)?;
+         Ok(())
