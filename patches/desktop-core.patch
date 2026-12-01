@@ -1,0 +1,262 @@
+diff --git a/vnt/src/channel/socket/mod.rs b/vnt/src/channel/socket/mod.rs
+index 14052c2..72ab071 100644
+--- a/vnt/src/channel/socket/mod.rs
++++ b/vnt/src/channel/socket/mod.rs
+@@ -16,13 +16,32 @@ pub trait VntSocketTrait {
+     fn set_ip_unicast_if(&self, _interface: &LocalInterface) -> anyhow::Result<()> {
+         Ok(())
+     }
++
++    #[cfg(any(target_os = "windows", target_os = "macos"))]
++    fn set_ip_v6_unicast_if(&self, interface: &LocalInterface) -> anyhow::Result<()>;
+ }
+ 
+ #[derive(Clone, Debug, Default)]
+ pub struct LocalInterface {
+     index: u32,
+-    #[cfg(unix)]
+     name: Option<String>,
++    source: Option<Ipv4Addr>,
++}
++
++impl LocalInterface {
++    pub fn explicit(ip: Ipv4Addr) -> anyhow::Result<Self> {
++        let mut interface = get_interface(ip)?;
++        interface.source = Some(ip);
++        log::info!(
++            "出口网卡: {}, 索引: {}, IPv4: {}",
++            interface.name.as_deref().unwrap_or("unknown"), interface.index, ip
++        );
++        Ok(interface)
++    }
++
++    pub fn is_explicit(&self) -> bool {
++        self.source.is_some()
++    }
+ }
+ 
+ pub async fn connect_tcp(
+@@ -52,13 +71,20 @@ pub fn create_tcp(
+     };
+     if v4 {
+         socket.set_ip_unicast_if(default_interface)?;
++        if let Some(ip) = default_interface.source {
++            socket.bind(&SocketAddr::from((ip, 0)).into())?;
++        }
++    }
++    #[cfg(any(target_os = "windows", target_os = "macos"))]
++    if !v4 && default_interface.is_explicit() {
++        socket.set_ip_v6_unicast_if(default_interface)?;
+     }
+     socket.set_nonblocking(true)?;
+     socket.set_nodelay(true)?;
+     Ok(tokio::net::TcpSocket::from_std_stream(socket.into()))
+ }
+ pub fn bind_udp_ops(
+-    addr: SocketAddr,
++    mut addr: SocketAddr,
+     only_v6: bool,
+     default_interface: &LocalInterface,
+ ) -> anyhow::Result<socket2::Socket> {
+@@ -69,6 +95,11 @@ pub fn bind_udp_ops(
+             Some(Protocol::UDP),
+         )?;
+         socket.set_ip_unicast_if(default_interface)?;
++        if addr.ip().is_unspecified() {
++            if let Some(ip) = default_interface.source {
++                addr.set_ip(ip.into());
++            }
++        }
+         socket
+     } else {
+         let socket = socket2::Socket::new(
+@@ -79,6 +110,10 @@ pub fn bind_udp_ops(
+         socket
+             .set_only_v6(only_v6)
+             .with_context(|| format!("set_only_v6 failed: {}", &addr))?;
++        #[cfg(any(target_os = "windows", target_os = "macos"))]
++        if default_interface.is_explicit() {
++            socket.set_ip_v6_unicast_if(default_interface)?;
++        }
+         socket
+     };
+     socket.set_nonblocking(true)?;
+@@ -100,8 +135,8 @@ pub fn get_interface(dest_ip: Ipv4Addr) -> anyhow::Result<LocalInterface> {
+                 if ip == dest_ip {
+                     return Ok(LocalInterface {
+                         index: iface.index,
+-                        #[cfg(unix)]
+                         name: Some(iface.name),
++                        source: None,
+                     });
+                 }
+             }
+diff --git a/vnt/src/channel/socket/unix.rs b/vnt/src/channel/socket/unix.rs
+index d638cf6..ab9db98 100644
+--- a/vnt/src/channel/socket/unix.rs
++++ b/vnt/src/channel/socket/unix.rs
+@@ -21,6 +21,11 @@ impl VntSocketTrait for socket2::Socket {
+         }
+         Ok(())
+     }
++
++    fn set_ip_v6_unicast_if(&self, interface: &LocalInterface) -> anyhow::Result<()> {
++        self.bind_device_by_index_v6(std::num::NonZeroU32::new(interface.index))?;
++        Ok(())
++    }
+ }
+ 
+ pub fn get_best_interface(dest_ip: Ipv4Addr) -> anyhow::Result<LocalInterface> {
+diff --git a/vnt/src/channel/socket/windows.rs b/vnt/src/channel/socket/windows.rs
+index a518178..e4a7951 100644
+--- a/vnt/src/channel/socket/windows.rs
++++ b/vnt/src/channel/socket/windows.rs
+@@ -5,7 +5,8 @@ use std::os::windows::io::AsRawSocket;
+ use windows_sys::core::PCSTR;
+ use windows_sys::Win32::NetworkManagement::IpHelper::GetBestInterfaceEx;
+ use windows_sys::Win32::Networking::WinSock::{
+-    htonl, setsockopt, AF_INET, IPPROTO_IP, IP_UNICAST_IF, SOCKADDR, SOCKADDR_IN, SOCKET_ERROR,
++    htonl, setsockopt, AF_INET, IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_IF, IP_UNICAST_IF,
++    SOCKADDR, SOCKADDR_IN, SOCKET_ERROR, WSAGetLastError,
+ };
+ 
+ use crate::channel::socket::{LocalInterface, VntSocketTrait};
+@@ -36,6 +37,20 @@ impl VntSocketTrait for socket2::Socket {
+         }
+         Ok(())
+     }
++
++    fn set_ip_v6_unicast_if(&self, interface: &LocalInterface) -> anyhow::Result<()> {
++        let index = interface.index;
++        let status = unsafe {
++            setsockopt(
++                self.as_raw_socket() as usize, IPPROTO_IPV6, IPV6_UNICAST_IF,
++                &index as *const _ as PCSTR, mem::size_of_val(&index) as i32,
++            )
++        };
++        if status == SOCKET_ERROR {
++            return Err(std::io::Error::from_raw_os_error(unsafe { WSAGetLastError() }).into());
++        }
++        Ok(())
++    }
+ }
+ 
+ pub fn get_best_interface(dest_ip: Ipv4Addr) -> anyhow::Result<LocalInterface> {
+@@ -54,5 +69,5 @@ pub fn get_best_interface(dest_ip: Ipv4Addr) -> anyhow::Result<LocalInterface> {
+         }
+         index
+     };
+-    Ok(LocalInterface { index })
++    Ok(LocalInterface { index, ..LocalInterface::default() })
+ }
+diff --git a/vnt/src/channel/ws_channel.rs b/vnt/src/channel/ws_channel.rs
+index f786262..fda3eed 100644
+--- a/vnt/src/channel/ws_channel.rs
++++ b/vnt/src/channel/ws_channel.rs
+@@ -9,6 +9,7 @@ use std::time::Duration;
+ use tokio::net::TcpStream;
+ use tokio::sync::mpsc::{channel, Receiver};
+ use tokio_tungstenite::tungstenite::http::StatusCode;
++use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+ use tokio_tungstenite::tungstenite::{Error, Message};
+ use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
+ 
+@@ -80,13 +81,35 @@ where
+     H: RecvChannelHandler,
+ {
+     let mut count = 0;
+-    log::info!("尝试建立连接 {:?}", url);
+-    let (mut ws, response) = loop {
++    log::info!("尝试建立 WebSocket 连接");
++    let (mut ws, _) = loop {
+         count += 1;
+         if count > 3 {
+             Err(anyhow::anyhow!("发生多次重定向，链接终止"))?
+         }
+-        match tokio::time::timeout(Duration::from_secs(3), connect_async(url)).await? {
++        let connect = async {
++            let interface = context.default_interface();
++            if !interface.is_explicit() {
++                return connect_async(url.as_str()).await;
++            }
++            let request = url.as_str().into_client_request()?;
++            let uri = request.uri();
++            let host = uri.host().ok_or(Error::Io(std::io::Error::new(
++                std::io::ErrorKind::InvalidInput, "WebSocket address has no host",
++            )))?;
++            let port = uri.port_u16().unwrap_or(if uri.scheme_str() == Some("wss") { 443 } else { 80 });
++            let mut last_error = std::io::Error::new(std::io::ErrorKind::NotFound, "WebSocket host has no address");
++            for address in tokio::net::lookup_host((host.trim_matches(&['[', ']'][..]), port)).await? {
++                match crate::channel::socket::connect_tcp(address, interface).await {
++                    Ok(stream) => return tokio_tungstenite::client_async_tls_with_config(
++                        request, stream, None, None,
++                    ).await,
++                    Err(error) => last_error = std::io::Error::other(error),
++                }
++            }
++            Err(Error::Io(last_error))
++        };
++        match tokio::time::timeout(Duration::from_secs(3), connect).await? {
+             Ok(rs) => break rs,
+             Err(e) => {
+                 if let Error::Http(res) = &e {
+@@ -98,19 +121,18 @@ where
+                     {
+                         if let Some(v) = res.headers().get("Location") {
+                             if let Ok(redirect) = v.to_str() {
+-                                log::info!("url重定向响应头 {:?}", res.headers());
+-                                log::info!("url重定向地址 {}", redirect);
++                                log::info!("WebSocket 服务器重定向");
+                                 url = redirect.to_string();
+                                 continue;
+                             }
+                         }
+                     }
+                 }
+-                return Err(e)?;
++                anyhow::bail!("WebSocket 连接或握手失败");
+             }
+         }
+     };
+-    log::info!("ws协议握手 {:?}", response);
++    log::info!("WebSocket 握手成功");
+     ws.send(Message::Binary(data)).await?;
+     let (mut ws_write, ws_read) = ws.split();
+     let (sender, mut receiver) = channel::<Vec<u8>>(100);
+diff --git a/vnt/src/core/conn.rs b/vnt/src/core/conn.rs
+index 248f8a8..1d04d37 100644
+--- a/vnt/src/core/conn.rs
++++ b/vnt/src/core/conn.rs
+@@ -97,7 +97,6 @@ impl VntInner {
+         callback: Call,
+         device: Device,
+     ) -> anyhow::Result<Self> {
+-        log::info!("config: {:?}", config);
+         let (up_traffic_meter, down_traffic_meter) = if config.enable_traffic {
+             (
+                 Some(TrafficMeterMultiAddress::default()),
+@@ -139,7 +138,10 @@ impl VntInner {
+             nat::local_ipv4()
+         };
+ 
+-        let default_interface = if config.in_ips.is_empty() {
++        let explicit_ip = config.local_ipv4.filter(|_| cfg!(any(target_os = "windows", target_os = "macos")));
++        let default_interface = if let Some(ip) = explicit_ip {
++            LocalInterface::explicit(ip)?
++        } else if config.in_ips.is_empty() {
+             //没有改变路由，不需要绑定网卡
+             LocalInterface::default()
+         } else {
+diff --git a/vnt/src/handle/maintain/idle.rs b/vnt/src/handle/maintain/idle.rs
+index d610018..10db554 100644
+--- a/vnt/src/handle/maintain/idle.rs
++++ b/vnt/src/handle/maintain/idle.rs
+@@ -134,7 +134,7 @@ fn check_gateway_channel<Call: VntCallback>(
+         }
+         //需要重连
+         call.connect(ConnectInfo::new(*count, current_device.connect_server));
+-        log::info!("发送握手请求,{:?}", config);
++        log::info!("发送握手请求");
+         if let Err(e) = handshake.send(context, config.server_secret, current_device.connect_server)
+         {
+             log::warn!("{:?}", e);

@@ -1,0 +1,1247 @@
+diff --git a/lib/data_persistence.dart b/lib/data_persistence.dart
+index 7498dc7..f28b887 100644
+--- a/lib/data_persistence.dart
++++ b/lib/data_persistence.dart
+@@ -1,104 +1,138 @@
++import 'dart:convert';
++import 'dart:io';
++
+ import 'package:flutter/material.dart';
+ import 'package:shared_preferences/shared_preferences.dart';
+-import 'network_config.dart';
+-import 'dart:convert';
+ import 'package:uuid/uuid.dart';
+ 
++import 'desktop_config_store.dart';
++import 'network_config.dart';
++
+ class DataPersistence {
+   static const String dataKey = 'data-key';
+   static const String vntUniqueIdKey = 'vnt-unique-id-key';
+-
+-  Future<void> saveData(List<NetworkConfig> configs) async {
+-    final prefs = await SharedPreferences.getInstance();
+-    List<String> jsonDataList =
+-        configs.map((config) => jsonEncode(config.toJson())).toList();
+-    await prefs.setStringList(dataKey, jsonDataList);
+-  }
+-
+-  Future<List<NetworkConfig>> loadData() async {
+-    final prefs = await SharedPreferences.getInstance();
+-    List<String>? jsonDataList = prefs.getStringList(dataKey);
+-
+-    if (jsonDataList != null) {
+-      return jsonDataList
+-          .map((jsonData) => NetworkConfig.fromJson(jsonDecode(jsonData)))
+-          .toList();
++  static Future<DesktopConfigStore>? _desktop;
++
++  static bool get usesDesktopStore => Platform.isWindows || Platform.isMacOS;
++
++  static Future<DesktopConfigStore> desktopStore() =>
++      _desktop ??= DesktopConfigStore.open();
++
++  Future<void> saveData(List<NetworkConfig> configs,
++      {List<NetworkConfig>? expected}) async {
++    if (usesDesktopStore) {
++      final store = await desktopStore();
++      await store.update((document) {
++        if (expected != null) {
++          final original = (document['profiles'] as List<dynamic>)
++              .map((profile) => NetworkConfig.fromJson(profile).toJson())
++              .toList();
++          if (jsonEncode(original) !=
++              jsonEncode(expected.map((profile) => profile.toJson()).toList())) {
++            throw StateError('配置已被其他实例修改');
++          }
++        }
++        document['profiles'] = configs.map((config) => config.toJson()).toList();
++      });
+     } else {
+-      return [];
++      final prefs = await SharedPreferences.getInstance();
++      await prefs.setStringList(
++          dataKey, configs.map((config) => jsonEncode(config.toJson())).toList());
+     }
+   }
+ 
+-  Future<String> loadUniqueId() async {
+-    final prefs = await SharedPreferences.getInstance();
+-    String? uniqueId = prefs.getString(vntUniqueIdKey);
+-    if (uniqueId == null || uniqueId.isEmpty) {
+-      uniqueId = const Uuid().v4().toString();
+-      prefs.setString(vntUniqueIdKey, uniqueId);
++  Future<List<NetworkConfig>> loadData() async {
++    if (usesDesktopStore) {
++      final document = await (await desktopStore()).read();
++      return (document['profiles'] as List<dynamic>)
++          .map((profile) => NetworkConfig.fromJson(profile as Map<String, dynamic>))
++          .toList();
+     }
+-    return uniqueId;
+-  }
+-
+-  Future<Size?> loadWindowSize() async {
+     final prefs = await SharedPreferences.getInstance();
+-    final width = prefs.getDouble('window-width');
+-    final height = prefs.getDouble('window-height');
+-    if (width != null && height != null) {
+-      return Size(width, height);
+-    }
+-    return const Size(600, 700);
++    return (prefs.getStringList(dataKey) ?? [])
++        .map((entry) => NetworkConfig.fromJson(jsonDecode(entry)))
++        .toList();
+   }
+ 
+-  Future<void> saveWindowSize(Size size) async {
+-    if (size.width == 600 && size.height == 700) {
+-      return;
++  Future<T?> _get<T>(String key) async {
++    if (usesDesktopStore) {
++      final document = await (await desktopStore()).read();
++      return (document['global_settings'] as Map<String, dynamic>)[key] as T?;
+     }
+     final prefs = await SharedPreferences.getInstance();
+-    await prefs.setDouble('window-width', size.width);
+-    await prefs.setDouble('window-height', size.height);
++    return prefs.get(key) as T?;
+   }
+ 
+-  Future<bool?> loadCloseApp() async {
+-    final prefs = await SharedPreferences.getInstance();
+-    return prefs.getBool('is-close-app');
+-  }
+-
+-  Future<void> saveCloseApp(bool isClose) async {
+-    final prefs = await SharedPreferences.getInstance();
+-    prefs.setBool('is-close-app', isClose);
+-  }
+-
+-  Future<bool?> loadAutoStart() async {
+-    final prefs = await SharedPreferences.getInstance();
+-    return prefs.getBool('is-auto-start');
+-  }
+-
+-  Future<void> saveAutoStart(bool autoStart) async {
+-    final prefs = await SharedPreferences.getInstance();
+-    prefs.setBool('is-auto-start', autoStart);
++  Future<void> _saveAll(Map<String, Object> values) async {
++    if (usesDesktopStore) {
++      final store = await desktopStore();
++      await store.update((document) {
++        (document['global_settings'] as Map<String, dynamic>).addAll(values);
++      });
++    } else {
++      final prefs = await SharedPreferences.getInstance();
++      for (final entry in values.entries) {
++        switch (entry.value) {
++          case String value:
++            await prefs.setString(entry.key, value);
++          case bool value:
++            await prefs.setBool(entry.key, value);
++          case double value:
++            await prefs.setDouble(entry.key, value);
++        }
++      }
++    }
+   }
+ 
+-  Future<bool?> loadAutoConnect() async {
+-    final prefs = await SharedPreferences.getInstance();
+-    return prefs.getBool('is-auto-connect');
++  Future<String> loadUniqueId() async {
++    if (usesDesktopStore) {
++      late String id;
++      await (await desktopStore()).update((document) {
++        final settings = document['global_settings'] as Map<String, dynamic>;
++        final saved = settings[vntUniqueIdKey];
++        id = saved is String && saved.isNotEmpty ? saved : const Uuid().v4();
++        settings[vntUniqueIdKey] = id;
++      });
++      return id;
++    }
++    final saved = await _get<String>(vntUniqueIdKey);
++    if (saved != null && saved.isNotEmpty) return saved;
++    final id = const Uuid().v4();
++    await _saveAll({vntUniqueIdKey: id});
++    return id;
+   }
+ 
+-  Future<void> saveAutoConnect(bool autoConnect) async {
+-    final prefs = await SharedPreferences.getInstance();
+-    prefs.setBool('is-auto-connect', autoConnect);
++  Future<Size?> loadWindowSize() async {
++    final width = await _get<num>('window-width');
++    final height = await _get<num>('window-height');
++    return width != null && height != null
++        ? Size(width.toDouble(), height.toDouble())
++        : const Size(600, 700);
+   }
+ 
+-  Future<String?> loadDefaultKey() async {
+-    final prefs = await SharedPreferences.getInstance();
+-    return prefs.getString('default-key');
++  Future<void> saveWindowSize(Size size) async {
++    if (size.width == 600 && size.height == 700) return;
++    await _saveAll({'window-width': size.width, 'window-height': size.height});
+   }
+ 
+-  Future<void> saveDefaultKey(String defaultKey) async {
+-    final prefs = await SharedPreferences.getInstance();
+-    prefs.setString('default-key', defaultKey);
+-  }
++  Future<bool?> loadCloseApp() => _get<bool>('is-close-app');
++  Future<void> saveCloseApp(bool value) => _saveAll({'is-close-app': value});
++  Future<bool?> loadAutoStart() => _get<bool>('is-auto-start');
++  Future<void> saveAutoStart(bool value) => _saveAll({'is-auto-start': value});
++  Future<bool?> loadAutoConnect() => _get<bool>('is-auto-connect');
++  Future<void> saveAutoConnect(bool value) => _saveAll({'is-auto-connect': value});
++  Future<String?> loadDefaultKey() => _get<String>('default-key');
++  Future<void> saveDefaultKey(String value) => _saveAll({'default-key': value});
+ 
+   Future<void> clear() async {
+-    final prefs = await SharedPreferences.getInstance();
+-    prefs.clear();
++    if (usesDesktopStore) {
++      await (await desktopStore()).update((document) {
++        document['profiles'] = [];
++        document['global_settings'] = <String, dynamic>{};
++      });
++    } else {
++      final prefs = await SharedPreferences.getInstance();
++      await prefs.clear();
++    }
+   }
+ }
+diff --git a/lib/desktop_config_store.dart b/lib/desktop_config_store.dart
+new file mode 100644
+index 0000000..7943802
+--- /dev/null
++++ b/lib/desktop_config_store.dart
+@@ -0,0 +1,320 @@
++import 'dart:convert';
++import 'dart:io';
++
++import 'package:shared_preferences/shared_preferences.dart';
++import 'package:synchronized/synchronized.dart';
++
++import 'network_config.dart';
++
++class DesktopConfigStore {
++  static const schemaVersion = 1;
++  static const backupCount = 5;
++  static final lock = Lock();
++  static const settingKeys = {
++    'vnt-unique-id-key', 'window-width', 'window-height', 'is-close-app',
++    'is-auto-start', 'is-auto-connect', 'default-key',
++  };
++
++  DesktopConfigStore(this.directory, {this.macUsername});
++
++  final Directory directory;
++  final String? macUsername;
++  File get _file => File('${directory.path}/config.json');
++
++  static Future<DesktopConfigStore> open() async {
++    if (Platform.isWindows) {
++      final roaming = Platform.environment['APPDATA'];
++      if (roaming == null || roaming.isEmpty) {
++        throw StateError('无法定位 Windows 用户配置目录');
++      }
++      return DesktopConfigStore(Directory('$roaming/VntApp'));
++    }
++
++    final uid = await Process.run('/usr/bin/id', ['-u']);
++    if (uid.exitCode != 0) throw StateError('无法识别当前用户');
++    final elevated = uid.stdout.toString().trim() == '0';
++    final login = elevated
++        ? await Process.run('/usr/bin/stat', ['-f', '%Su', '/dev/console'])
++        : await Process.run('/usr/bin/id', ['-un']);
++    final user = login.stdout.toString().trim();
++    if (login.exitCode != 0 ||
++        user == 'root' ||
++        user == 'loginwindow' ||
++        !RegExp(r'^[A-Za-z0-9_.-]+$').hasMatch(user)) {
++      throw StateError('无法识别 macOS 登录用户');
++    }
++    final record = await Process.run(
++        '/usr/bin/dscacheutil', ['-q', 'user', '-a', 'name', user]);
++    final home = RegExp(r'^dir: (/.+)$', multiLine: true)
++        .firstMatch(record.stdout.toString())
++        ?.group(1);
++    if (record.exitCode != 0 || home == null) {
++      throw StateError('无法定位 macOS 登录用户目录');
++    }
++    return DesktopConfigStore(
++        Directory('$home/Library/Application Support/VntApp'),
++        macUsername: elevated ? user : null);
++  }
++
++  Future<Map<String, dynamic>> read() => lock.synchronized(() async {
++        return decode(await _loadOrMigrate());
++      });
++
++  Future<void> update(void Function(Map<String, dynamic>) change) =>
++      lock.synchronized(() async {
++        final previous = await _loadOrMigrate();
++        final document = decode(previous);
++        change(document);
++        final next = const JsonEncoder.withIndent('  ').convert(document);
++        if (next != previous) await _replace(previous, next);
++      });
++
++  static Map<String, dynamic> decode(String content) {
++    try {
++      final document = jsonDecode(content) as Map<String, dynamic>;
++      if (document['schema_version'] != schemaVersion) {
++        throw const FormatException();
++      }
++      for (final profile in document['profiles'] as List<dynamic>) {
++        NetworkConfig.fromJson(profile as Map<String, dynamic>);
++      }
++      document['global_settings'] as Map<String, dynamic>;
++      return document;
++    } catch (_) {
++      throw const FormatException('配置文件损坏或版本不受支持，已保留原文件');
++    }
++  }
++
++  Future<String> _loadOrMigrate() async {
++    final existing = await _readCurrent();
++    if (existing != null) return existing;
++    final legacy = await _readLegacy();
++    final profiles = <Map<String, dynamic>>[];
++    try {
++      final entries = (legacy['data-key'] ?? legacy['flutter.data-key'] ?? [])
++          as List<dynamic>;
++      for (final entry in entries) {
++        final profile = jsonDecode(entry as String) as Map<String, dynamic>;
++        NetworkConfig.fromJson(profile);
++        profiles.add(profile);
++      }
++    } catch (_) {
++      throw const FormatException('旧配置无法读取，已保留旧数据');
++    }
++    final next = const JsonEncoder.withIndent('  ').convert({
++      'schema_version': schemaVersion,
++      'profiles': profiles,
++      'global_settings': {
++        for (final key in settingKeys)
++          if (legacy.containsKey(key) || legacy.containsKey('flutter.$key'))
++            key: legacy[key] ?? legacy['flutter.$key'],
++      },
++    });
++    await _replace(null, next);
++    return next;
++  }
++
++  Future<Map<String, dynamic>> _readLegacy() async {
++    final prefs = await SharedPreferences.getInstance();
++    final candidates = <File>[];
++    if (Platform.isWindows) {
++      final appDir = File(Platform.resolvedExecutable).parent;
++      candidates.addAll([
++        File('${directory.parent.path}/com.example/vnt_app/shared_preferences.json'),
++        File('${appDir.path}/shared_preferences.json'),
++      ]);
++    } else if (Platform.isMacOS) {
++      final home = directory.parent.parent.parent;
++      candidates.add(File('${home.path}/Library/Preferences/top.wherewego.vntApp.plist'));
++      if (macUsername != null) {
++        candidates.add(File('/var/root/Library/Preferences/top.wherewego.vntApp.plist'));
++      }
++    }
++
++    final dated = <(File, DateTime)>[];
++    for (final file in candidates) {
++      try {
++        final modified = await file.lastModified();
++        dated.add((file, modified));
++      } on PathNotFoundException {
++        continue;
++      }
++    }
++    dated.sort((a, b) => b.$2.compareTo(a.$2));
++    for (final candidate in dated) {
++      try {
++        final String contents;
++        if (Platform.isMacOS) {
++          final plist = await Process.run(
++              '/usr/bin/plutil', ['-convert', 'json', '-o', '-', '--', candidate.$1.path]);
++          if (plist.exitCode != 0) throw const FormatException();
++          contents = plist.stdout as String;
++        } else {
++          contents = await candidate.$1.readAsString();
++        }
++        final legacy = jsonDecode(contents) as Map<String, dynamic>;
++        if (legacy.containsKey('flutter.data-key') || legacy.containsKey('data-key')) {
++          return legacy;
++        }
++      } catch (_) {
++        throw const FormatException('无法读取旧版配置文件，已保留原文件');
++      }
++    }
++    return {for (final key in prefs.getKeys()) key: prefs.get(key)};
++  }
++
++  Future<String?> _readCurrent() async {
++    if (Platform.isMacOS) {
++      final result = await _macProcess('read');
++      final output = await utf8.decoder.bind(result.stdout).join();
++      final status = await result.exitCode;
++      if (status == 3) return null;
++      if (status != 0) throw StateError('无法读取用户配置');
++      return output;
++    }
++    try {
++      return await _file.readAsString();
++    } on PathNotFoundException {
++      return null;
++    }
++  }
++
++  Future<void> _replace(String? previous, String next) async {
++    final stamp = DateTime.now().toUtc().toIso8601String().replaceAll(':', '-');
++    if (Platform.isMacOS) {
++      final process = await _macProcess('write');
++      final output = process.stdout.drain<void>();
++      process.stdin.add(utf8.encode(jsonEncode([previous, next, stamp])));
++      await process.stdin.close();
++      await output;
++      final status = await process.exitCode;
++      if (status == 4) throw StateError('配置已被其他实例修改，请重新打开后再保存');
++      if (status != 0) throw StateError('无法保存用户配置');
++      return;
++    }
++
++    await directory.create(recursive: true);
++    final guard = await File('${directory.path}/config.lock').open(mode: FileMode.append);
++    try {
++      await guard.lock(FileLock.blockingExclusive);
++      if (await _readCurrent() != previous) {
++        throw StateError('配置已被其他实例修改，请重新打开后再保存');
++      }
++      final backups = Directory('${directory.path}/backups');
++      if (previous != null) {
++        await backups.create();
++        await _atomicWrite(File('${backups.path}/$stamp.json'), previous);
++      }
++      await _atomicWrite(_file, next);
++      if (previous != null) {
++        final entries = await backups.list().where((entry) => entry is File &&
++            RegExp(r'[/\\]\d{4}-\d{2}-\d{2}T[\d.-]+Z\.json$').hasMatch(entry.path)).toList();
++        entries.sort((a, b) => b.path.compareTo(a.path));
++        for (final old in entries.skip(backupCount)) {
++          try {
++            await old.delete();
++          } on FileSystemException {
++            // Configuration was committed; retry pruning on the next save.
++          }
++        }
++      }
++    } finally {
++      await guard.close();
++    }
++  }
++
++  static Future<void> _atomicWrite(File destination, String content) async {
++    final staging = await destination.parent.createTemp('.save-');
++    try {
++      final temporary = File('${staging.path}/config.tmp');
++      final file = await temporary.open(mode: FileMode.write);
++      try {
++        await file.writeString(content);
++        await file.flush();
++      } finally {
++        await file.close();
++      }
++      await temporary.rename(destination.path);
++    } finally {
++      try {
++        await staging.delete(recursive: true);
++      } on FileSystemException {
++        // A stale staging directory is never read as configuration.
++      }
++    }
++  }
++
++  Future<Process> _macProcess(String operation) async {
++    final args = ['-e', _macStore, directory.path, operation, '$backupCount'];
++    final process = macUsername == null
++        ? await Process.start('/usr/bin/perl', args)
++        : await Process.start(
++            '/usr/bin/sudo', ['-n', '-u', macUsername!, '--', '/usr/bin/perl', ...args]);
++    process.stderr.drain<void>();
++    return process;
++  }
++}
++
++// The r6 process can run as root. Perform every live store operation with the
++// login user's permissions so a relaunch cannot leave root-owned configuration.
++const _macStore = r'''
++use strict;
++use warnings;
++use File::Path qw(make_path);
++use File::Temp qw(tempfile);
++use Fcntl qw(:flock);
++use Errno qw(ENOENT);
++use Encode qw(encode);
++use IO::Handle;
++use JSON::PP qw(decode_json);
++
++my ($dir, $operation, $keep) = @ARGV;
++umask 0077;
++my $path = "$dir/config.json";
++sub read_config {
++    my ($name) = @_;
++    open(my $file, '<:raw', $name) or do {
++        return undef if $! == ENOENT;
++        die "open config";
++    };
++    local $/;
++    return <$file> // '';
++}
++if ($operation eq 'read') {
++    my $text = read_config($path);
++    exit 3 unless defined $text;
++    binmode STDOUT;
++    print $text;
++    exit 0;
++}
++make_path($dir);
++open(my $lock, '>>', "$dir/config.lock") or die "open lock";
++flock($lock, LOCK_EX) or die "lock config";
++binmode STDIN;
++local $/;
++my ($previous, $next, $stamp) = @{decode_json(<STDIN>)};
++my $current = read_config($path);
++exit 4 if defined($previous) != defined($current)
++    || (defined($previous) && encode('UTF-8', $previous) ne $current);
++sub atomic_write {
++    my ($folder, $target, $contents) = @_;
++    my ($part, $temporary) = tempfile('.save-XXXXXXXX', SUFFIX => '.tmp', DIR => $folder, UNLINK => 1);
++    binmode $part, ':encoding(UTF-8)';
++    print {$part} $contents or die "write config";
++    $part->flush or die "flush config";
++    $part->sync or die "sync config";
++    close($part) or die "close config";
++    rename($temporary, $target) or die "replace config";
++}
++my $backups = "$dir/backups";
++if (defined $previous) {
++    make_path($backups);
++    atomic_write($backups, "$backups/$stamp.json", $previous);
++}
++atomic_write($dir, $path, $next);
++if (defined $previous && opendir(my $entries, $backups)) {
++    my @names = sort { $b cmp $a }
++        grep { /^\d{4}-\d{2}-\d{2}T[\d.-]+Z\.json$/ } readdir($entries);
++    unlink(map { "$backups/$_" } @names[$keep .. $#names]) if @names > $keep;
++}
++''';
+diff --git a/lib/main.dart b/lib/main.dart
+index 81c5449..355b828 100644
+--- a/lib/main.dart
++++ b/lib/main.dart
+@@ -8,6 +8,7 @@ import 'network_config_input_page.dart';
+ import 'custom_app_bar.dart';
+ import 'data_persistence.dart';
+ import 'network_config.dart';
++import 'physical_network.dart';
+ import 'about_page.dart';
+ import 'dart:async';
+ import 'settings_page.dart';
+@@ -50,7 +51,7 @@ Future<bool> isRunningAsRoot() async {
+ /// 关键:提权助手运行在 root 的 Mach bootstrap 里,不在用户 Aqua 会话中,
+ /// 直接启动 GUI 会连不上 WindowServer 而闪退(r3/r4 的教训)。
+ /// 须用 launchctl asuser 把进程放回当前登录用户的 Aqua 会话,
+-/// 同时保持 root 身份(不降权)。日志写到 /tmp/vnt_app-root.log 便于排查。
++/// 同时保持 root 身份，配置仍由登录用户读写。
+ Future<bool> relaunchAsAdmin(String token) async {
+   if (!Platform.isMacOS) return false;
+   try {
+@@ -71,17 +72,11 @@ Future<bool> relaunchAsAdmin(String token) async {
+     String shellQuote(String value) => "'${value.replaceAll("'", "'\\''")}'";
+     String appleScriptEscape(String value) =>
+         value.replaceAll('\\', '\\\\').replaceAll('"', '\\"');
+-    final userPlist = shellQuote(
+-        '/Users/$consoleUser/Library/Preferences/top.wherewego.vntApp.plist');
+-    final rootPlist = shellQuote(
+-        '/var/root/Library/Preferences/top.wherewego.vntApp.plist');
+-    final prefix = 'if [ -f $userPlist ] && '
+-        '{ [ ! -e $rootPlist ] || [ $userPlist -nt $rootPlist ]; }; then '
+-        'mkdir -p /var/root/Library/Preferences && '
+-        'cp $userPlist $rootPlist || exit 1; fi; '
+-        '/bin/launchctl asuser ${shellQuote(consoleUid)} ';
+-    final suffix = ' --vnt-ready-token=$token '
+-        '> /tmp/vnt_app-root.log 2>&1 < /dev/null &';
++    final prefix = 'umask 077; /bin/mkdir -p /var/root/Library/Logs || exit 1; '
++        '/bin/launchctl asuser ${shellQuote(consoleUid)} '
++        '/usr/bin/env VNT_READY_TOKEN=$token ';
++    const suffix =
++        ' > /var/root/Library/Logs/vnt_app-root.log 2>&1 < /dev/null &';
+     final exe = appleScriptEscape(Platform.resolvedExecutable);
+     final script = 'do shell script ("${appleScriptEscape(prefix)}" & '
+         '(quoted form of "$exe") & "${appleScriptEscape(suffix)}") '
+@@ -96,15 +91,12 @@ Future<bool> relaunchAsAdmin(String token) async {
+ 
+ Future<void> main() async {
+   WidgetsFlutterBinding.ensureInitialized(); // 确保Flutter框架已初始化
+-  String? readyToken;
+-  for (final argument in Platform.executableArguments) {
+-    if (argument.startsWith('--vnt-ready-token=')) {
+-      final token = argument.substring('--vnt-ready-token='.length);
+-      if (token.length == 32 && RegExp(r'^[0-9a-f]{32}$').hasMatch(token)) {
+-        readyToken = token;
+-      }
+-    }
+-  }
++  final inheritedToken = Platform.environment['VNT_READY_TOKEN'];
++  final readyToken = Platform.isMacOS &&
++          inheritedToken != null &&
++          RegExp(r'^[0-9a-f]{32}$').hasMatch(inheritedToken)
++      ? inheritedToken
++      : null;
+   try {
+     await setupStableWorkDir();
+   } catch (e) {
+@@ -124,7 +116,16 @@ Future<void> main() async {
+   if (Platform.isWindows || Platform.isMacOS || Platform.isLinux) {
+     await windowManager.ensureInitialized();
+ 
+-    final windowSize = await DataPersistence().loadWindowSize();
++    Size? windowSize;
++    try {
++      windowSize = await DataPersistence().loadWindowSize();
++    } catch (_) {
++      await windowManager.show();
++      runApp(const MaterialApp(home: Scaffold(body: Center(
++        child: Text('无法读取 VntApp 配置，已保留原文件。请检查用户数据目录后重启。'),
++      ))));
++      return;
++    }
+     windowManager.setTitle('VNT app');
+     if (windowSize != null) {
+       await windowManager.setSize(windowSize);
+@@ -286,7 +287,6 @@ class _HomePageState extends State<HomePage> with WindowListener {
+         }
+       }
+     }
+-    debugPrint('defaultConf $defaultConf');
+ 
+     if (adminRelaunchInProgress) return;
+     await _connect(defaultConf);
+@@ -365,7 +365,7 @@ class _HomePageState extends State<HomePage> with WindowListener {
+     if (!mounted) return;
+     ScaffoldMessenger.of(context).showSnackBar(
+       const SnackBar(content: Text(
+-          '新实例未能启动，已保留当前实例，请用终端 sudo 打开并查看 /tmp/vnt_app-root.log')),
++          '新实例未能启动，已保留当前实例。管理员日志位于 /var/root/Library/Logs/vnt_app-root.log')),
+     );
+   }
+ 
+@@ -466,15 +466,29 @@ class _HomePageState extends State<HomePage> with WindowListener {
+       ),
+     );
+ 
+-    if (result != null && result is NetworkConfig) {
+-      setState(() {
+-        if (index >= 0) {
+-          _configs[index] = result;
+-        } else {
+-          _configs.add(result);
+-        }
+-      });
+-      _dataPersistence.saveData(_configs);
++    if (result is NetworkConfig && mounted) {
++      final next = [..._configs];
++      if (index >= 0) {
++        next[index] = result;
++      } else {
++        next.add(result);
++      }
++      await _saveProfiles(next);
++    }
++  }
++
++  Future<bool> _saveProfiles(List<NetworkConfig> next) async {
++    try {
++      await _dataPersistence.saveData(next, expected: _configs);
++      if (mounted) setState(() => _configs = next);
++      return true;
++    } catch (_) {
++      if (mounted) {
++        ScaffoldMessenger.of(context).showSnackBar(
++          const SnackBar(content: Text('保存失败，原有配置已保留。')),
++        );
++      }
++      return false;
+     }
+   }
+ 
+@@ -679,11 +693,11 @@ class _HomePageState extends State<HomePage> with WindowListener {
+     try {
+       await vntManager.create(config, receivePort.sendPort);
+     } catch (e) {
+-      debugPrint('dart catch e: $e');
++      debugPrint('VntApp connection initialization failed');
+       if (!mounted) return;
+ 
+       Navigator.of(context).popUntil((route) => route.isFirst);
+-      var msg = e.toString();
++      final msg = e is BindingError ? e.message : '核心初始化失败，请检查网络与配置。';
+       ScaffoldMessenger.of(context).showSnackBar(
+         SnackBar(
+             content: Text(
+@@ -763,12 +777,9 @@ class _HomePageState extends State<HomePage> with WindowListener {
+           title: Text('是否删除配置[${_configs[index].configName}]'),
+           actions: [
+             TextButton(
+-              onPressed: () {
++              onPressed: () async {
+                 Navigator.of(context).pop();
+-                setState(() {
+-                  _configs.removeAt(index);
+-                });
+-                _dataPersistence.saveData(_configs);
++                await _saveProfiles([..._configs]..removeAt(index));
+               },
+               style: TextButton.styleFrom(
+                 foregroundColor: Colors.white,
+@@ -992,8 +1003,10 @@ Future<void> copyAppropriateDll() async {
+       throw UnsupportedError('Unsupported architecture: $arch');
+   }
+ 
+-  final dllFile = File('wintun.dll');
+-  final sourceFile = File(dllPath);
++  final programDir = File(Platform.resolvedExecutable).parent.path;
++  final dllFile = File('$programDir/wintun.dll');
++  if (await dllFile.exists()) return;
++  final sourceFile = File('$programDir/$dllPath');
+   // 将 DLL 文件复制到目标位置
+   await sourceFile.copy(dllFile.path);
+ }
+diff --git a/lib/network_config.dart b/lib/network_config.dart
+index f239373..4f1b452 100644
+--- a/lib/network_config.dart
++++ b/lib/network_config.dart
+@@ -1,3 +1,5 @@
++enum BindingMode { automatic, named, fixed }
++
+ class NetworkConfig {
+   String itemKey;
+   String configName;
+@@ -28,6 +30,9 @@ class NetworkConfig {
+   String compressor;
+   bool allowWg;
+   String localIpv4;
++  BindingMode bindingMode;
++  String bindingAdapter;
++  bool bindingFallback;
+ 
+   NetworkConfig({
+     required this.itemKey,
+@@ -59,6 +64,9 @@ class NetworkConfig {
+     required this.compressor,
+     required this.allowWg,
+     required this.localIpv4,
++    this.bindingMode = BindingMode.automatic,
++    this.bindingAdapter = '',
++    this.bindingFallback = false,
+   });
+   Map<String, dynamic> toJson() {
+     return {
+@@ -74,7 +82,7 @@ class NetworkConfig {
+       'mapping': portMappings,
+       'password': groupPassword,
+       'server_encrypt': isServerEncrypted,
+-      'tcp': protocol,
++      'protocol': protocol,
+       'finger': dataFingerprintVerification,
+       'cipher_model': encryptionAlgorithm,
+       'device_id': deviceID,
+@@ -91,6 +99,9 @@ class NetworkConfig {
+       'compressor': compressor,
+       'allow_wire_guard': allowWg,
+       'local_ipv4': localIpv4,
++      'binding_mode': bindingMode.name,
++      'binding_adapter': bindingAdapter,
++      'binding_fallback': bindingFallback,
+     };
+   }
+ 
+@@ -142,7 +153,7 @@ class NetworkConfig {
+       portMappings: List<String>.from(json['mapping']),
+       groupPassword: json['password'],
+       isServerEncrypted: json['server_encrypt'],
+-      protocol: json['protocol'] ?? 'UDP',
++      protocol: json['protocol'] ?? (json['tcp'] is String ? json['tcp'] : 'UDP'),
+       dataFingerprintVerification: json['finger'],
+       encryptionAlgorithm: json['cipher_model'],
+       deviceID: json['device_id'],
+@@ -152,13 +163,19 @@ class NetworkConfig {
+       firstLatency: json['first_latency'],
+       noInIpProxy: json['no_proxy'],
+       dns: List<String>.from(json['dns']),
+-      simulatedPacketLossRate: json['packet_loss'],
++      simulatedPacketLossRate: (json['packet_loss'] as num).toDouble(),
+       simulatedLatency: json['packet_delay'],
+       punchModel: json['punch_model'],
+       useChannelType: json['use_channel'],
+       compressor: json['compressor'] ?? 'none',
+       allowWg: json['allow_wire_guard'] ?? false,
+       localIpv4: json['local_ipv4'] ?? '',
++      bindingMode: json['binding_mode'] == null
++          ? ((json['local_ipv4'] as String?)?.trim().isNotEmpty == true
++              ? BindingMode.fixed : BindingMode.automatic)
++          : BindingMode.values.byName(json['binding_mode'] as String),
++      bindingAdapter: json['binding_adapter'] ?? '',
++      bindingFallback: json['binding_fallback'] ?? false,
+     );
+   }
+ }
+diff --git a/lib/network_config_input_page.dart b/lib/network_config_input_page.dart
+index afbe7de..a2077d4 100644
+--- a/lib/network_config_input_page.dart
++++ b/lib/network_config_input_page.dart
+@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
+ import 'custom_app_bar.dart';
+ import 'data_persistence.dart';
+ import 'network_config.dart';
++import 'physical_network.dart';
+ import 'dart:io';
+ import 'widgets/custom_tooltip_text_field.dart';
+ import 'utils/ip_utils.dart';
+@@ -24,6 +25,12 @@ class _NetworkConfigInputPageState extends State<NetworkConfigInputPage> {
+           : Platform.operatingSystemVersion);
+   final _virtualIPv4Controller = TextEditingController();
+   final _localIPv4Controller = TextEditingController();
++  BindingMode _bindingMode = BindingMode.automatic;
++  String _bindingAdapter = '';
++  bool _bindingFallback = false;
++  List<PhysicalAdapter> _adapters = [];
++  bool _loadingAdapters = false;
++  bool _adapterError = false;
+   final _serverAddressController = TextEditingController();
+   final _stunServers = <TextEditingController>[];
+   final _inIps = <TextEditingController>[];
+@@ -66,6 +73,7 @@ class _NetworkConfigInputPageState extends State<NetworkConfigInputPage> {
+     } else {
+       _loadDefault();
+     }
++    if (PhysicalNetwork.supported) _refreshAdapters();
+     if (_stunServers.isEmpty) {
+       _stunServers.add(TextEditingController());
+     }
+@@ -149,8 +157,11 @@ class _NetworkConfigInputPageState extends State<NetworkConfigInputPage> {
+         _compressionLevel = int.tryParse(arr[1]) ?? 3;
+       }
+     }
+-    _allowWg = config.allowWg ? 'FALSE' : 'TRUE';
+     _localIPv4Controller.text = config.localIpv4;
++    _bindingMode = config.bindingMode;
++    _bindingAdapter = config.bindingAdapter;
++    _bindingFallback = config.bindingFallback;
++    _allowWg = config.allowWg ? 'TRUE' : 'FALSE';
+     setState(() {
+       _routingMode = config.firstLatency ? 'LOW_LATENCY' : 'P2P';
+       _builtInIpProxy = config.noInIpProxy ? 'CLOSE' : 'OPEN';
+@@ -158,7 +169,9 @@ class _NetworkConfigInputPageState extends State<NetworkConfigInputPage> {
+   }
+ 
+   Future<void> getDeviceUniqueId() async {
++    if (widget.config != null) return;
+     String uniqueId = await DataPersistence().loadUniqueId();
++    if (!mounted) return;
+     setState(() {
+       _deviceIDController.text = uniqueId;
+     });
+@@ -231,7 +244,12 @@ class _NetworkConfigInputPageState extends State<NetworkConfigInputPage> {
+         compressor:
+             '$_compressionMethod${_compressionMethod == 'zstd' ? ',$_compressionLevel' : ''}',
+         allowWg: _allowWg == 'FALSE' ? false : true,
+-        localIpv4: _localIPv4Controller.text,
++        localIpv4: !PhysicalNetwork.supported || _bindingMode == BindingMode.fixed
++            ? _localIPv4Controller.text.trim()
++            : '',
++        bindingMode: _bindingMode,
++        bindingAdapter: _bindingAdapter,
++        bindingFallback: _bindingFallback,
+       );
+       Navigator.pop(context, config);
+     } else {
+@@ -290,7 +308,7 @@ class _NetworkConfigInputPageState extends State<NetworkConfigInputPage> {
+             child: Column(
+               children: [
+                 CustomTooltipTextField(
+-                  controller: _nameController,
++                   controller: _nameController,
+                   labelText: '配置名称',
+                   tooltipMessage: '(方便区分不同配置项，可填任意字符)',
+                   maxLength: 10,
+@@ -580,18 +598,17 @@ class _NetworkConfigInputPageState extends State<NetworkConfigInputPage> {
+                         null,
+                         false,
+                       ),
+-                      CustomTooltipTextField(
+-                        controller: _localIPv4Controller,
++                       if (PhysicalNetwork.supported) ..._bindingFields(),
++                       if (!PhysicalNetwork.supported || _bindingMode == BindingMode.fixed)
++                       CustomTooltipTextField(
++                         controller: _localIPv4Controller,
+                         labelText: '本地IPv4',
+                         tooltipMessage: '(不输入则自动获取)',
+                         maxLength: 15,
+                         validator: (value) {
+-                          final regex = RegExp(
+-                            r'^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$',
+-                          );
+-                          if (value != null &&
+-                              value.isNotEmpty &&
+-                              !regex.hasMatch(value)) {
++                          final address = (value ?? '').trim();
++                          if ((PhysicalNetwork.supported || address.isNotEmpty) &&
++                              !PhysicalNetwork.validAddress(address)) {
+                             return '请输入有效的 IPv4 地址';
+                           }
+                           return null;
+@@ -980,8 +997,75 @@ class _NetworkConfigInputPageState extends State<NetworkConfigInputPage> {
+         return null;
+       },
+     );
++    }
++  }
++
++  Future<void> _refreshAdapters() async {
++    setState(() {
++      _loadingAdapters = true;
++      _adapterError = false;
++    });
++    try {
++      final adapters = await PhysicalNetwork.list();
++      if (!mounted) return;
++      setState(() {
++        _adapters = adapters;
++        _bindingAdapter = PhysicalNetwork.find(adapters, _bindingAdapter)?.id ??
++            _bindingAdapter;
++      });
++    } on BindingError {
++      if (mounted) setState(() => _adapterError = true);
++    } finally {
++      if (mounted) setState(() => _loadingAdapters = false);
++    }
++  }
++
++  List<Widget> _bindingFields() {
++    final missing = _bindingAdapter.isNotEmpty &&
++        _adapters.every((adapter) => adapter.id != _bindingAdapter);
++    return [
++      DropdownButtonFormField<BindingMode>(
++        decoration: const InputDecoration(labelText: '物理网卡绑定'),
++        value: _bindingMode,
++        items: const [
++          DropdownMenuItem(value: BindingMode.automatic, child: Text('自动选择活跃物理网卡')),
++          DropdownMenuItem(value: BindingMode.named, child: Text('指定物理网卡')),
++          DropdownMenuItem(value: BindingMode.fixed, child: Text('手动固定 IPv4')),
++        ],
++        onChanged: (mode) => setState(() => _bindingMode = mode!),
++      ),
++      if (_bindingMode == BindingMode.named) ...[
++        DropdownButtonFormField<String>(
++          decoration: const InputDecoration(labelText: '物理网卡'),
++          isExpanded: true,
++          value: _bindingAdapter.isEmpty ? null : _bindingAdapter,
++          items: [
++            if (missing)
++              DropdownMenuItem(value: _bindingAdapter, child: const Text('原网卡当前不可用')),
++            for (final adapter in _adapters)
++              DropdownMenuItem(
++                value: adapter.id,
++                child: Text('${adapter.name} · ${adapter.addresses.isNotEmpty ? adapter.addresses.join(', ') : '无可用 IPv4'}',
++                    overflow: TextOverflow.ellipsis),
++              ),
++          ],
++          onChanged: (id) => setState(() => _bindingAdapter = id ?? ''),
++          validator: (id) => id == null || id.isEmpty ? '请选择物理网卡' : null,
++        ),
++        TextButton(
++          onPressed: _loadingAdapters ? null : _refreshAdapters,
++          child: Text(_loadingAdapters ? '正在刷新…' : '刷新网卡'),
++        ),
++        if (_adapterError) const Text('无法读取网卡，请刷新重试。'),
++        SwitchListTile(
++          contentPadding: EdgeInsets.zero,
++          title: const Text('网卡不可用时自动回退'),
++          value: _bindingFallback,
++          onChanged: (value) => setState(() => _bindingFallback = value),
++        ),
++      ],
++    ];
+   }
+-}
+ 
+ String? stripPrefix(String input, String prefix) {
+   if (input.startsWith(prefix)) {
+diff --git a/lib/physical_network.dart b/lib/physical_network.dart
+new file mode 100644
+index 0000000..f12db6e
+--- /dev/null
++++ b/lib/physical_network.dart
+@@ -0,0 +1,204 @@
++import 'dart:convert';
++import 'dart:io';
++
++import 'network_config.dart';
++
++class PhysicalAdapter {
++  const PhysicalAdapter(this.id, this.name, this.index, this.addresses, this.metric);
++
++  final String id;
++  final String name;
++  final int index;
++  final List<String> addresses;
++  final int? metric;
++}
++
++class BindingError implements Exception {
++  const BindingError(this.message);
++  final String message;
++  @override
++  String toString() => message;
++}
++
++class PhysicalNetwork {
++  static bool get supported => Platform.isWindows || Platform.isMacOS;
++  static final _virtual = RegExp(
++    r'^(utun|tun|tap|awdl|llw|bridge|lo\d|vnt[-_ ]|vethernet)|'
++    r'wintun|clash|mihomo|\bmeta\b|sing[-_ ]?box|tailscale|zerotier|wireguard|'
++    r'docker|hyper[-_ ]?v|vmware|virtualbox|loopback',
++    caseSensitive: false,
++  );
++
++  static bool validAddress(String address) {
++    final ip = InternetAddress.tryParse(address);
++    if (ip == null || ip.type != InternetAddressType.IPv4) return false;
++    final bytes = ip.rawAddress;
++    return bytes[0] != 0 && bytes[0] != 127 && bytes[0] < 224 &&
++        !(bytes[0] == 169 && bytes[1] == 254);
++  }
++
++  static Future<List<PhysicalAdapter>> list() async {
++    try {
++      final adapters = Platform.isWindows
++          ? await _windows()
++          : Platform.isMacOS ? await _macos() : <PhysicalAdapter>[];
++      adapters.sort((a, b) {
++        final rank = (a.metric ?? 0x7fffffff).compareTo(b.metric ?? 0x7fffffff);
++        return rank == 0 ? a.index.compareTo(b.index) : rank;
++      });
++      return adapters;
++    } catch (_) {
++      throw const BindingError('无法读取物理网卡和 IPv4 路由，请检查网络后重试。');
++    }
++  }
++
++  static PhysicalAdapter? find(List<PhysicalAdapter> adapters, String id) {
++    for (final adapter in adapters) {
++      if (adapter.id.toLowerCase() == id.toLowerCase() ||
++          adapter.name.toLowerCase() == id.toLowerCase()) {
++        return adapter;
++      }
++    }
++    return null;
++  }
++
++  static Future<String?> resolve(NetworkConfig profile) async {
++    if (!supported) return profile.localIpv4.isEmpty ? null : profile.localIpv4;
++    final adapters = await list();
++    PhysicalAdapter? selected;
++    String? address;
++    if (profile.bindingMode == BindingMode.fixed) {
++      address = profile.localIpv4.trim();
++      for (final adapter in adapters) {
++        if (adapter.addresses.contains(address)) {
++          selected = adapter;
++          break;
++        }
++      }
++      if (selected == null) {
++        throw const BindingError('固定 IPv4 当前不属于可用物理网卡，请检查地址或重选绑定模式。');
++      }
++    } else if (profile.bindingMode == BindingMode.named) {
++      selected = find(adapters, profile.bindingAdapter);
++      if (selected == null || selected.addresses.isEmpty) {
++        if (!profile.bindingFallback) {
++          throw const BindingError('指定物理网卡已断开、不可用或没有有效 IPv4，请重选网卡。');
++        }
++        selected = null;
++        stdout.writeln('指定物理网卡不可用，尝试自动选择其他物理网卡');
++      }
++    }
++    if (selected == null) {
++      for (final adapter in adapters) {
++        if (adapter.metric != null && adapter.addresses.isNotEmpty) {
++          selected = adapter;
++          break;
++        }
++      }
++    }
++    if (selected == null) {
++      throw const BindingError('未找到具有 IPv4 默认路由的可用物理网卡。');
++    }
++    return address ?? selected.addresses.first;
++  }
++
++  static Future<String> _run(String program, List<String> args) async {
++    final process = await Process.start(program, args, environment: {'LC_ALL': 'C'});
++    final stdout = utf8.decoder.bind(process.stdout).join();
++    final stderr = process.stderr.drain<void>();
++    final status = await process.exitCode.timeout(const Duration(seconds: 12),
++        onTimeout: () {
++      process.kill();
++      throw const BindingError('读取网卡信息超时');
++    });
++    await stderr;
++    final output = await stdout;
++    if (status != 0) throw const BindingError('无法枚举网卡');
++    return output;
++  }
++
++  static Future<List<PhysicalAdapter>> _windows() async {
++    final root = Platform.environment['SystemRoot'] ?? r'C:\Windows';
++    final output = await _run('$root/System32/WindowsPowerShell/v1.0/powershell.exe',
++        ['-NoProfile', '-NonInteractive', '-Command', _windowsInventory]);
++    return (jsonDecode(output.trim()) as List<dynamic>).where((entry) =>
++        !_virtual.hasMatch('${entry['name']} ${entry['description']}')).map((entry) {
++      return PhysicalAdapter(
++        entry['id'] as String, entry['name'] as String, entry['index'] as int,
++        List<String>.from(entry['addresses']).where(validAddress).toList(),
++        entry['metric'] as int?,
++      );
++    }).toList();
++  }
++
++  static Future<List<PhysicalAdapter>> _macos() async {
++    final hardware = await _run('/usr/sbin/networksetup', ['-listallhardwareports']);
++    final routes = await _run('/usr/sbin/netstat', ['-rn', '-f', 'inet']);
++    final interfaces = await NetworkInterface.list(type: InternetAddressType.IPv4);
++    final order = <String, int>{};
++    for (final line in routes.split('\n')) {
++      final parts = line.trim().split(RegExp(r'\s+'));
++      if (parts.length >= 4 && parts.first == 'default' &&
++          !parts[2].contains('R')) {
++        order.putIfAbsent(parts[3], () => order.length);
++      }
++    }
++    final primary = await Process.run('/sbin/route', ['-n', 'get', '-inet', 'default']);
++    final preferred = RegExp(r'^\s*interface:\s*(\S+)', multiLine: true)
++        .firstMatch(primary.stdout.toString())?.group(1);
++    if (preferred != null && order.containsKey(preferred)) order[preferred] = -1;
++    final adapters = <PhysicalAdapter>[];
++    final ports = RegExp(r'Hardware Port: ([^\r\n]+)\r?\nDevice: ([^\r\n]+)');
++    for (final port in ports.allMatches(hardware)) {
++      final label = port.group(1)!;
++      final id = port.group(2)!;
++      if (_virtual.hasMatch('$id $label') || adapters.any((nic) => nic.id == id)) {
++        continue;
++      }
++      final matches = interfaces.where((nic) => nic.name == id);
++      if (matches.isEmpty) {
++        adapters.add(PhysicalAdapter(id, '$id ($label)', 0, [], null));
++        continue;
++      }
++      final nic = matches.first;
++      final status = await _run('/sbin/ifconfig', [id]);
++      final active = RegExp(r'^\s*status:\s*active\s*$', multiLine: true).hasMatch(status);
++      final addresses = active
++          ? nic.addresses.map((ip) => ip.address).where(validAddress).toList()
++          : <String>[];
++      adapters.add(PhysicalAdapter(id, '$id ($label)', nic.index, addresses, order[id]));
++    }
++    return adapters;
++  }
++}
++
++const _windowsInventory = r'''
++$ErrorActionPreference = 'Stop'
++[Console]::OutputEncoding = New-Object Text.UTF8Encoding($false)
++$routes = @(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue)
++$result = @(foreach ($adapter in Get-NetAdapter -Physical) {
++  $index = $adapter.ifIndex
++  $addresses = @()
++  $metric = $null
++  if ($adapter.Status -eq 'Up') {
++    $addresses = @(Get-NetIPAddress -InterfaceIndex $index -AddressFamily IPv4 -ErrorAction SilentlyContinue |
++      Where-Object { $_.AddressState -eq 'Preferred' -and !$_.SkipAsSource } |
++      ForEach-Object { $_.IPAddress })
++    $route = $routes | Where-Object InterfaceIndex -eq $index |
++      Sort-Object RouteMetric | Select-Object -First 1
++    if ($route) {
++      $ip = Get-NetIPInterface -InterfaceIndex $index -AddressFamily IPv4
++      $metric = [int]$route.RouteMetric + [int]$ip.InterfaceMetric
++    }
++  }
++  [ordered]@{
++    id = $adapter.InterfaceGuid.ToString()
++    name = $adapter.Name
++    description = $adapter.InterfaceDescription
++    index = $index
++    addresses = $addresses
++    metric = $metric
++  }
++})
++ConvertTo-Json -InputObject $result -Depth 4 -Compress
++''';
+diff --git a/lib/vnt/vnt_manager.dart b/lib/vnt/vnt_manager.dart
+index 5093b86..59464ef 100644
+--- a/lib/vnt/vnt_manager.dart
++++ b/lib/vnt/vnt_manager.dart
+@@ -7,6 +7,7 @@ import 'dart:typed_data';
+ import 'package:flutter/material.dart';
+ import 'package:flutter/services.dart';
+ import 'package:vnt_app/network_config.dart';
++import 'package:vnt_app/physical_network.dart';
+ import 'package:vnt_app/src/rust/api/vnt_api.dart';
+ import 'package:vnt_app/utils/ip_utils.dart';
+ 
+@@ -22,6 +23,10 @@ class VntBox {
+     required this.networkConfig,
+   });
+   static Future<VntBox> create(NetworkConfig config, SendPort uiCall) async {
++    if (config.token.trim().isEmpty) {
++      throw const BindingError('请先在配置中填写房间 Token。');
++    }
++    final localIpv4 = await PhysicalNetwork.resolve(config);
+     var vntConfig = VntConfig(
+         tap: false,
+         token: config.token,
+@@ -53,7 +58,7 @@ class VntBox {
+         portMappingList: config.portMappings,
+         compressor: config.compressor.isEmpty ? 'none' : config.compressor,
+         allowWireGuard: config.allowWg,
+-        localIpv4: config.localIpv4.isEmpty ? null : config.localIpv4);
++        localIpv4: localIpv4);
+     var vntCall = VntApiCallback(successFn: () {
+       uiCall.send('success');
+     }, createTunFn: (info) {
+diff --git a/rust/src/api/vnt_api.rs b/rust/src/api/vnt_api.rs
+index 7fc2e12..734e590 100644
+--- a/rust/src/api/vnt_api.rs
++++ b/rust/src/api/vnt_api.rs
+@@ -23,7 +23,6 @@ use vnt::{
+ 
+ #[flutter_rust_bridge::frb] // Synchronous mode for simplicity of the demo
+ pub async fn vnt_init(vnt_config: VntConfig, call: VntApiCallback) -> anyhow::Result<VntApi> {
+-    log::debug!("vnt_init:{:?}", vnt_config);
+     match tokio::task::spawn_blocking(|| VntApi::new(vnt_config, call)).await {
+         Ok(rs) => match rs {
+             Ok(rs) => Ok(rs),
+@@ -100,7 +99,6 @@ pub struct VntApi {
+ 
+ impl VntApi {
+     pub fn new(vnt_config: VntConfig, call: VntApiCallback) -> anyhow::Result<VntApi> {
+-        log::debug!("解析参数:{:?}", vnt_config);
+         // 转换 in_ips
+         let mut in_ips: Vec<(u32, u32, Ipv4Addr)> = Vec::with_capacity(vnt_config.in_ips.len());
+         for (a, b, ip_str) in vnt_config.in_ips {
